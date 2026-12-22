@@ -21,6 +21,8 @@ pub struct RuntimeSettings {
     pub delete_evicted_sessions: bool,
     pub default_web_search: bool,
     pub model_cache_ttl_secs: u64,
+    /// Optional upstream HTTP/HTTPS/SOCKS5/SOCKS5H proxy URL. Empty string means direct.
+    pub upstream_proxy: String,
 }
 
 impl Default for RuntimeSettings {
@@ -32,6 +34,7 @@ impl Default for RuntimeSettings {
             delete_evicted_sessions: true,
             default_web_search: false,
             model_cache_ttl_secs: 300,
+            upstream_proxy: String::new(),
         }
     }
 }
@@ -53,7 +56,68 @@ impl RuntimeSettings {
                 "model_cache_ttl_secs 必须在 1 到 {MODEL_CACHE_TTL_UPPER_SECS} 秒之间"
             ));
         }
+        validate_upstream_proxy(&self.upstream_proxy)?;
         Ok(())
+    }
+}
+
+/// Validates and trims an optional upstream proxy URL (`http`, `https`, `socks5`, `socks5h`).
+/// Empty/whitespace input clears the proxy (direct connection).
+pub fn validate_upstream_proxy(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.len() > 512 {
+        return Err("代理 URL 长度不能超过 512 个字符".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("代理 URL 不能包含空白或控制字符".into());
+    }
+    let url = reqwest::Url::parse(trimmed).map_err(|_| "代理 URL 格式无效".to_string())?;
+    let scheme = url.scheme();
+    if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
+        return Err("代理协议仅支持 http、https、socks5 或 socks5h".into());
+    }
+    if url.host_str().is_none_or(|h| h.is_empty()) {
+        return Err("代理 URL 缺少主机名".into());
+    }
+    if matches!(scheme, "socks5" | "socks5h") {
+        if url.port().is_none() {
+            return Err("SOCKS5 代理 URL 必须显式指定端口".into());
+        }
+    } else if url.port_or_known_default().is_none() {
+        return Err("代理 URL 缺少有效端口".into());
+    }
+    if url.query().is_some() || url.fragment().is_some() || (!url.path().is_empty() && url.path() != "/") {
+        return Err("代理 URL 不能包含路径、查询参数或片段".into());
+    }
+    // Confirm reqwest itself accepts the URL without echoing credentials in error messages.
+    reqwest::Proxy::all(trimmed).map_err(|_| "代理 URL 不被 HTTP 客户端支持".to_string())?;
+    Ok(trimmed.to_string())
+}
+
+/// Redacts any embedded password from a proxy URL for safe display in UI and logs.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return "[invalid proxy]".to_string();
+    };
+    let host = url.host_str().unwrap_or("");
+    let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
+    if url.password().is_some() {
+        if !url.username().is_empty() {
+            format!("{}://{}:****@{}{}", url.scheme(), url.username(), host, port_part)
+        } else {
+            format!("{}://:****@{}{}", url.scheme(), host, port_part)
+        }
+    } else if !url.username().is_empty() {
+        format!("{}://{}@{}{}", url.scheme(), url.username(), host, port_part)
+    } else {
+        format!("{}://{}{}", url.scheme(), host, port_part)
     }
 }
 
@@ -210,7 +274,9 @@ impl SettingsStore {
         self.inner.read().await.settings.clone()
     }
 
-    pub async fn update(&self, new_settings: RuntimeSettings) -> Result<RuntimeSettings, SettingsError> {
+    pub async fn update(&self, mut new_settings: RuntimeSettings) -> Result<RuntimeSettings, SettingsError> {
+        new_settings.upstream_proxy =
+            validate_upstream_proxy(&new_settings.upstream_proxy).map_err(SettingsError::Invalid)?;
         new_settings
             .validate()
             .map_err(SettingsError::Invalid)?;
@@ -457,6 +523,7 @@ mod tests {
             delete_evicted_sessions: false,
             default_web_search: true,
             model_cache_ttl_secs: 120,
+            upstream_proxy: String::new(),
         }
     }
 
@@ -495,6 +562,49 @@ mod tests {
         assert!(s.validate().is_err());
         s.model_cache_ttl_secs = 10;
         assert!(s.validate().is_ok());
+
+        s.upstream_proxy = "ftp://example.com:21".into();
+        assert!(s.validate().is_err());
+        s.upstream_proxy = "socks5h://user:pass@hk.example.com:1080".into();
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn proxy_validation_and_redaction() {
+        assert_eq!(validate_upstream_proxy("   ").unwrap(), "");
+        assert_eq!(
+            validate_upstream_proxy("http://127.0.0.1:7890").unwrap(),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(
+            validate_upstream_proxy("https://proxy.example.com").unwrap(),
+            "https://proxy.example.com"
+        );
+        assert_eq!(
+            validate_upstream_proxy("socks5://127.0.0.1:1080").unwrap(),
+            "socks5://127.0.0.1:1080"
+        );
+        assert_eq!(
+            validate_upstream_proxy("socks5h://alice:secret@hk.example.com:1080").unwrap(),
+            "socks5h://alice:secret@hk.example.com:1080"
+        );
+
+        assert!(validate_upstream_proxy("ftp://127.0.0.1:21").is_err());
+        assert!(validate_upstream_proxy("socks5://hk.example.com").is_err());
+        assert!(validate_upstream_proxy("http://bad host:8080").is_err());
+        assert!(validate_upstream_proxy("http://127.0.0.1:8080/path").is_err());
+        assert!(validate_upstream_proxy("http://127.0.0.1:8080?x=1").is_err());
+
+        assert_eq!(
+            redact_proxy_url("socks5h://alice:secret@hk.example.com:1080"),
+            "socks5h://alice:****@hk.example.com:1080"
+        );
+        assert_eq!(
+            redact_proxy_url("http://127.0.0.1:7890"),
+            "http://127.0.0.1:7890"
+        );
+        assert_eq!(redact_proxy_url(""), "");
+        assert_eq!(redact_proxy_url("not-a-url"), "[invalid proxy]");
     }
 
     #[tokio::test]

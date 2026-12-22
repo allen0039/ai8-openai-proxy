@@ -410,6 +410,7 @@ td code { font-size: 12px; }
           <div class="card-title">账户余额与上游信息</div>
           <pre id="ov-balance" class="balance-pre">—</pre>
           <div class="kv"><span>上游 API Base URL</span><code id="ov-api-base" class="wrap-code">—</code></div>
+          <div class="kv"><span>上游代理</span><code id="ov-upstream-proxy" class="wrap-code">直连</code></div>
           <div class="kv"><span>上游 X-APP-VERSION</span><code id="ov-app-version">—</code></div>
           <div class="kv"><span>代理版本</span><span id="ov-version">—</span></div>
         </div>
@@ -636,8 +637,18 @@ td code { font-size: 12px; }
             </label>
             <label class="check"><input id="set-delete-evicted" type="checkbox"> 回收 / 过期时在上游删除会话（delete_evicted_sessions）</label>
             <label class="check"><input id="set-default-web-search" type="checkbox"> 默认开启联网搜索（default_web_search）</label>
+            <label class="field">
+              <span>上游代理入口 <code>upstream_proxy</code></span>
+              <span id="set-proxy-current" class="muted small">当前：直连（未配置）</span>
+              <input id="set-upstream-proxy" class="input" type="text" autocomplete="off" placeholder="留空保持不变；支持 http://、https://、socks5://、socks5h://（可带 user:pass@）">
+            </label>
+            <label class="check"><input id="set-clear-proxy" type="checkbox"> 清除代理，恢复直连</label>
+            <div id="proxy-test-msg" class="form-msg" hidden></div>
             <div id="settings-msg" class="form-msg" hidden></div>
-            <div><button id="settings-save-btn" class="btn btn-primary" type="submit">保存设置</button></div>
+            <div class="card-actions">
+              <button id="settings-save-btn" class="btn btn-primary" type="submit">保存设置</button>
+              <button id="proxy-test-btn" class="btn" type="button">测试代理连通性</button>
+            </div>
           </form>
         </div>
         <div class="card">
@@ -914,7 +925,13 @@ td code { font-size: 12px; }
       if (msg && typeof msg !== 'string') {
         try { msg = JSON.stringify(msg); } catch (e2) { msg = String(msg); }
       }
-      if (!msg) msg = '请求失败 (HTTP ' + resp.status + ')';
+      if (!msg) {
+        if (resp.status === 502) {
+          msg = '网关/反代返回 HTTP 502（可能是上游连接超时，可在「日志与设置」配置 HTTP/SOCKS5 代理）';
+        } else {
+          msg = '请求失败 (HTTP ' + resp.status + ')';
+        }
+      }
       var apiErr = new Error(String(msg));
       apiErr.status = resp.status;
       apiErr.data = data;
@@ -1056,6 +1073,7 @@ td code { font-size: 12px; }
 
     $('ov-balance').textContent = formatBalance(data.balance);
     $('ov-api-base').textContent = data.api_base_url || '—';
+    $('ov-upstream-proxy').textContent = data.upstream_proxy || '直连';
     $('ov-app-version').textContent = data.app_version || '—';
     $('ov-session-mode').textContent = data.session_mode || '—';
     $('ov-sessions').textContent = (data.sessions_in_use || 0) + ' 使用中 / ' + (data.sessions_total || 0) + ' 总计';
@@ -1586,6 +1604,11 @@ td code { font-size: 12px; }
     $('set-model-cache-ttl').value = s.model_cache_ttl_secs;
     $('set-delete-evicted').checked = Boolean(s.delete_evicted_sessions);
     $('set-default-web-search').checked = Boolean(s.default_web_search);
+    $('set-proxy-current').textContent = s.upstream_proxy_configured
+      ? '当前：' + (s.upstream_proxy_display || '已配置')
+      : '当前：直连（未配置）';
+    $('set-upstream-proxy').value = '';
+    $('set-clear-proxy').checked = false;
   }
 
   function showFormMsg(node, text, isError) {
@@ -1608,6 +1631,13 @@ td code { font-size: 12px; }
         delete_evicted_sessions: $('set-delete-evicted').checked,
         default_web_search: $('set-default-web-search').checked,
       };
+      var clearProxy = $('set-clear-proxy').checked;
+      var proxyInput = $('set-upstream-proxy').value.trim();
+      if (clearProxy) {
+        payload.upstream_proxy = '';
+      } else if (proxyInput) {
+        payload.upstream_proxy = proxyInput;
+      }
       if (!Number.isInteger(payload.max_sessions) || payload.max_sessions < 1) {
         showFormMsg(msg, '最大会话数必须是大于等于 1 的整数', true);
         return;
@@ -1632,6 +1662,45 @@ td code { font-size: 12px; }
         showFormMsg(msg, err.message || '保存失败', true);
       } finally {
         btn.disabled = false;
+      }
+    });
+
+    $('proxy-test-btn').addEventListener('click', async function () {
+      var btn = this;
+      var testMsg = $('proxy-test-msg');
+      testMsg.hidden = true;
+      var body = {};
+      var clearProxy = $('set-clear-proxy').checked;
+      var proxyInput = $('set-upstream-proxy').value.trim();
+      if (clearProxy) {
+        body.upstream_proxy = '';
+      } else if (proxyInput) {
+        body.upstream_proxy = proxyInput;
+      }
+      btn.disabled = true;
+      btn.textContent = '测试中…';
+      try {
+        var res = await api('/admin/api/proxy/test', { method: 'POST', body: body });
+        var via = res && res.proxy ? res.proxy : '直连';
+        if (res && res.ok) {
+          showFormMsg(
+            testMsg,
+            '连通成功（' + (res.models_count || 0) + ' 个模型，耗时 ' + (res.latency_ms || 0) + ' ms，出口：' + via + '）',
+            false
+          );
+        } else {
+          var errText = (res && res.error) ? res.error : '连接失败';
+          showFormMsg(
+            testMsg,
+            '测试失败（耗时 ' + ((res && res.latency_ms) || 0) + ' ms，出口：' + via + '）：' + errText,
+            true
+          );
+        }
+      } catch (err) {
+        showFormMsg(testMsg, '测试请求失败：' + (err && err.message ? err.message : '未知错误'), true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = '测试代理连通性';
       }
     });
   }

@@ -128,7 +128,7 @@ pub struct ModelAttr {
 
 impl ModelAttr {
     pub fn integral_as_f64(&self) -> Option<f64> {
-        self.integral.as_ref().and_then(json_f64)
+        self.integral.as_ref().and_then(parse_integral_value)
     }
 }
 
@@ -140,6 +140,36 @@ pub fn json_f64(value: &Value) -> Option<f64> {
         _ => None,
     };
     parsed.filter(|f| f.is_finite())
+}
+
+/// Parses upstream model credit prices such as `2`, `"1.5"`, `"100积分"`, or `"⚡20"`.
+fn parse_integral_value(value: &Value) -> Option<f64> {
+    let parsed = match value {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let mut trimmed = s.trim().trim_start_matches('⚡').trim();
+            for suffix in ["积分", "点数", "点", "次"] {
+                if let Some(stripped) = trimmed.strip_suffix(suffix) {
+                    trimmed = stripped.trim();
+                    break;
+                }
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            for suffix in ["credits", "credit", "pts", "pt"] {
+                if lower.ends_with(suffix) {
+                    let keep = trimmed.len().saturating_sub(suffix.len());
+                    trimmed = trimmed[..keep].trim();
+                    break;
+                }
+            }
+            if trimmed.is_empty() {
+                return None;
+            }
+            trimmed.parse::<f64>().ok()
+        }
+        _ => None,
+    };
+    parsed.filter(|f| f.is_finite() && *f >= 0.0)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -223,8 +253,42 @@ impl ApiEnvelope {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct TmplEnvelope {
+    code: i64,
+    #[serde(default)]
+    data: Option<TmplData>,
+    #[serde(default)]
+    msg: Option<String>,
+    #[serde(default)]
+    err: Option<String>,
+}
+
+impl TmplEnvelope {
+    fn error_text(&self) -> String {
+        let raw = self
+            .err
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.msg.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("unknown error");
+        truncate(raw, 240)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProxyTestResult {
+    pub ok: bool,
+    pub proxy: String,
+    pub latency_ms: u64,
+    pub models_count: Option<usize>,
+    pub error: Option<String>,
+    pub error_code: Option<&'static str>,
+}
+
 pub struct UpstreamClient {
-    http: reqwest::Client,
+    http: RwLock<reqwest::Client>,
+    upstream_proxy_display: RwLock<String>,
     token_store: Arc<TokenStore>,
     meta: RwLock<UpstreamMeta>,
     site_url: String,
@@ -235,19 +299,45 @@ pub struct UpstreamClient {
 }
 
 impl UpstreamClient {
-    pub fn new(config: &Config, token_store: Arc<TokenStore>) -> Result<Self, String> {
-        let http = reqwest::Client::builder()
+    /// Builds an upstream HTTP client. Ambient proxy env vars are ignored (`.no_proxy()`)
+    /// so routing is controlled strictly by `proxy_url`.
+    pub fn build_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client, String> {
+        let mut builder = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .pool_max_idle_per_host(16)
             .user_agent(format!(
                 "Mozilla/5.0 (compatible; ai8-openai-proxy/{})",
                 env!("CARGO_PKG_VERSION")
-            ))
+            ));
+
+        if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let proxy =
+                reqwest::Proxy::all(url).map_err(|_| "invalid upstream proxy URL".to_string())?;
+            builder = builder.proxy(proxy);
+        }
+
+        builder
             .build()
-            .map_err(|e| format!("failed to build reqwest client: {e}"))?;
+            .map_err(|_| "failed to build upstream HTTP client".to_string())
+    }
+
+    pub fn new(
+        config: &Config,
+        token_store: Arc<TokenStore>,
+        initial_proxy: &str,
+    ) -> Result<Self, String> {
+        let trimmed_proxy = initial_proxy.trim();
+        let http = Self::build_http_client(if trimmed_proxy.is_empty() {
+            None
+        } else {
+            Some(trimmed_proxy)
+        })?;
+        let display = crate::settings::redact_proxy_url(trimmed_proxy);
 
         Ok(Self {
-            http,
+            http: RwLock::new(http),
+            upstream_proxy_display: RwLock::new(display),
             token_store,
             meta: RwLock::new(UpstreamMeta {
                 api_base_url: config.api_base_url.clone(),
@@ -257,9 +347,23 @@ impl UpstreamClient {
             site_url: config.site_url.clone(),
             model_cache_ttl_secs: AtomicU64::new(config.model_cache_ttl.as_secs().max(1)),
             upstream_timeout: config.upstream_timeout,
-            json_timeout: Duration::from_secs(30),
+            json_timeout: config.json_timeout,
             model_cache: RwLock::new(None),
         })
+    }
+
+    async fn http_client(&self) -> reqwest::Client {
+        self.http.read().await.clone()
+    }
+
+    /// Atomically swaps the active upstream HTTP client and its redacted display label.
+    pub async fn replace_http_client(&self, client: reqwest::Client, redacted_display: String) {
+        *self.http.write().await = client;
+        *self.upstream_proxy_display.write().await = redacted_display;
+    }
+
+    pub async fn proxy_display(&self) -> String {
+        self.upstream_proxy_display.read().await.clone()
     }
 
     /// Dynamically updates the `/chat/tmpl` model cache TTL without restarting the process.
@@ -279,8 +383,8 @@ impl UpstreamClient {
 
     /// Best-effort discovery of the latest API base URL from SITE_URL's entry bundle.
     pub async fn discover_upstream(&self) {
-        let html = match self
-            .http
+        let client = self.http_client().await;
+        let html = match client
             .get(format!("{}/", self.site_url))
             .timeout(Duration::from_secs(15))
             .send()
@@ -308,8 +412,7 @@ impl UpstreamClient {
             return;
         };
 
-        let app_js = match self
-            .http
+        let app_js = match client
             .get(format!("{}{}", self.site_url, app_js_path))
             .timeout(Duration::from_secs(15))
             .send()
@@ -339,8 +442,7 @@ impl UpstreamClient {
 
         if let Some(utils_rel) = extract_asset_path(&app_js, "assets/utils-", ".js") {
             let utils_url = format!("{}/{}", self.site_url, utils_rel);
-            if let Ok(resp) = self
-                .http
+            if let Ok(resp) = client
                 .get(utils_url)
                 .timeout(Duration::from_secs(15))
                 .send()
@@ -392,8 +494,8 @@ impl UpstreamClient {
     ) -> Result<Value, UpstreamError> {
         let (base, headers) = self.require_headers().await?;
         let url = format!("{base}{path}");
-        let mut req = self
-            .http
+        let client = self.http_client().await;
+        let mut req = client
             .request(method, &url)
             .headers(headers)
             .timeout(self.json_timeout);
@@ -458,6 +560,51 @@ impl UpstreamClient {
             .await
     }
 
+    async fn fetch_tmpl_once(&self) -> Result<TmplData, UpstreamError> {
+        let (base, headers) = self.require_headers().await?;
+        let url = format!("{base}/chat/tmpl");
+        let client = self.http_client().await;
+        let resp = client
+            .get(&url)
+            .headers(headers)
+            .timeout(self.json_timeout)
+            .send()
+            .await
+            .map_err(|e| UpstreamError::Http {
+                status: None,
+                detail: e.to_string(),
+            })?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| UpstreamError::Http {
+            status: None,
+            detail: e.to_string(),
+        })?;
+        if !status.is_success() {
+            return Err(UpstreamError::Http {
+                status: Some(status.as_u16()),
+                detail: truncate(&text, 240),
+            });
+        }
+        // Deserialize directly into TmplEnvelope so large unrelated fields (like `mcp`)
+        // never materialize as a `serde_json::Value` DOM.
+        let env: TmplEnvelope = serde_json::from_str(&text)
+            .map_err(|e| UpstreamError::BadResponse(format!("invalid /chat/tmpl JSON: {e}")))?;
+        if env.code == 0 {
+            return Ok(env.data.unwrap_or_default());
+        }
+        let msg = env.error_text();
+        if env.code == 2 {
+            self.token_store
+                .record_check(false, Some("upstream_auth_expired".into()))
+                .await;
+            return Err(UpstreamError::AuthExpired(msg));
+        }
+        Err(UpstreamError::Api {
+            code: env.code,
+            msg,
+        })
+    }
+
     pub async fn get_tmpl(&self, force_refresh: bool) -> Result<TmplData, UpstreamError> {
         let ttl = self.current_model_cache_ttl();
         if !force_refresh {
@@ -469,11 +616,14 @@ impl UpstreamClient {
             }
         }
 
-        let raw = self
-            .send_json(reqwest::Method::GET, "/chat/tmpl", None)
-            .await?;
-        let data: TmplData = serde_json::from_value(raw)
-            .map_err(|e| UpstreamError::BadResponse(format!("invalid /chat/tmpl payload: {e}")))?;
+        let data = match self.fetch_tmpl_once().await {
+            Ok(d) => d,
+            Err(UpstreamError::Http { status: None, .. }) => {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                self.fetch_tmpl_once().await?
+            }
+            Err(err) => return Err(err),
+        };
 
         let mut guard = self.model_cache.write().await;
         *guard = Some(ModelCache {
@@ -481,6 +631,154 @@ impl UpstreamClient {
             data: data.clone(),
         });
         Ok(data)
+    }
+
+    /// Tests connectivity to upstream `/chat/tmpl` using the active client (`None`),
+    /// direct connection (`Some("")`), or a candidate proxy URL (`Some("...")`).
+    pub async fn test_proxy(&self, candidate_proxy: Option<&str>) -> ProxyTestResult {
+        let (client, display) = match candidate_proxy {
+            None => (self.http_client().await, self.proxy_display().await),
+            Some(raw) => {
+                let validated = match crate::settings::validate_upstream_proxy(raw) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        return ProxyTestResult {
+                            ok: false,
+                            proxy: crate::settings::redact_proxy_url(raw),
+                            latency_ms: 0,
+                            models_count: None,
+                            error: Some(msg),
+                            error_code: Some("invalid_proxy"),
+                        };
+                    }
+                };
+                let client = match Self::build_http_client(if validated.is_empty() {
+                    None
+                } else {
+                    Some(&validated)
+                }) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        return ProxyTestResult {
+                            ok: false,
+                            proxy: crate::settings::redact_proxy_url(&validated),
+                            latency_ms: 0,
+                            models_count: None,
+                            error: Some(msg),
+                            error_code: Some("invalid_proxy"),
+                        };
+                    }
+                };
+                (client, crate::settings::redact_proxy_url(&validated))
+            }
+        };
+
+        let meta = self.meta.read().await.clone();
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&meta.app_version) {
+            headers.insert("X-APP-VERSION", v);
+        }
+        if let Ok(v) = reqwest::header::HeaderValue::from_str(&meta.locale) {
+            headers.insert("X-Locale", v);
+        }
+        if let Some(tok) = self.token_store.get_token().await {
+            if let Ok(v) = reqwest::header::HeaderValue::from_str(&tok) {
+                headers.insert(reqwest::header::AUTHORIZATION, v);
+            }
+        }
+
+        let url = format!("{}/chat/tmpl", meta.api_base_url);
+        let started = Instant::now();
+        let resp = match client
+            .get(&url)
+            .headers(headers)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                return ProxyTestResult {
+                    ok: false,
+                    proxy: display,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    error: Some("代理或上游连接失败 / 超时".into()),
+                    error_code: Some("upstream_http_error"),
+                };
+            }
+        };
+
+        let status = resp.status();
+        let text = match resp.text().await {
+            Ok(t) => t,
+            Err(_) => {
+                return ProxyTestResult {
+                    ok: false,
+                    proxy: display,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    error: Some("读取上游响应失败 / 超时".into()),
+                    error_code: Some("upstream_http_error"),
+                };
+            }
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+
+        if !status.is_success() {
+            return ProxyTestResult {
+                ok: false,
+                proxy: display,
+                latency_ms,
+                models_count: None,
+                error: Some(format!("upstream HTTP error (status={})", status.as_u16())),
+                error_code: Some("upstream_http_error"),
+            };
+        }
+
+        let env: TmplEnvelope = match serde_json::from_str(&text) {
+            Ok(e) => e,
+            Err(_) => {
+                return ProxyTestResult {
+                    ok: false,
+                    proxy: display,
+                    latency_ms,
+                    models_count: None,
+                    error: Some("upstream returned an invalid response".into()),
+                    error_code: Some("upstream_bad_response"),
+                };
+            }
+        };
+
+        if env.code == 0 {
+            let count = env.data.map(|d| d.models.len()).unwrap_or(0);
+            ProxyTestResult {
+                ok: true,
+                proxy: display,
+                latency_ms,
+                models_count: Some(count),
+                error: None,
+                error_code: None,
+            }
+        } else if env.code == 2 {
+            ProxyTestResult {
+                ok: false,
+                proxy: display,
+                latency_ms,
+                models_count: None,
+                error: Some("upstream authentication expired".into()),
+                error_code: Some("upstream_auth_expired"),
+            }
+        } else {
+            ProxyTestResult {
+                ok: false,
+                proxy: display,
+                latency_ms,
+                models_count: None,
+                error: Some(format!("upstream API error (code={})", env.code)),
+                error_code: Some("upstream_api_error"),
+            }
+        }
     }
 
     pub async fn cached_model_count(&self) -> usize {
@@ -540,8 +838,8 @@ impl UpstreamClient {
         );
 
         let url = format!("{base}/chat/completions");
-        let resp = self
-            .http
+        let client = self.http_client().await;
+        let resp = client
             .post(&url)
             .headers(headers)
             .timeout(self.upstream_timeout)
@@ -918,6 +1216,39 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(bad.attr.unwrap().integral_as_f64(), None);
+
+        let zh_unit: TmplModel = serde_json::from_value(json!({
+            "label": "E", "value": "e", "attr": { "integral": "100积分" }
+        }))
+        .unwrap();
+        assert_eq!(zh_unit.attr.unwrap().integral_as_f64(), Some(100.0));
+
+        let zh_decimal: TmplModel = serde_json::from_value(json!({
+            "label": "F", "value": "f", "attr": { "integral": "1.5 积分" }
+        }))
+        .unwrap();
+        assert_eq!(zh_decimal.attr.unwrap().integral_as_f64(), Some(1.5));
+
+        let bolt: TmplModel = serde_json::from_value(json!({
+            "label": "G", "value": "g", "attr": { "integral": "⚡20" }
+        }))
+        .unwrap();
+        assert_eq!(bolt.attr.unwrap().integral_as_f64(), Some(20.0));
+
+        let free: TmplModel = serde_json::from_value(json!({
+            "label": "H", "value": "h", "attr": { "integral": "free" }
+        }))
+        .unwrap();
+        assert_eq!(free.attr.unwrap().integral_as_f64(), None);
+    }
+
+    #[test]
+    fn builds_direct_http_and_socks5_clients() {
+        assert!(UpstreamClient::build_http_client(None).is_ok());
+        assert!(UpstreamClient::build_http_client(Some("http://127.0.0.1:8080")).is_ok());
+        assert!(
+            UpstreamClient::build_http_client(Some("socks5h://user:pass@127.0.0.1:1080")).is_ok()
+        );
     }
 
     #[test]

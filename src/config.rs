@@ -47,7 +47,9 @@ pub struct Config {
     pub max_body_bytes: usize,
     pub max_download_bytes: usize,
     pub upstream_timeout: Duration,
+    pub json_timeout: Duration,
     pub download_timeout: Duration,
+    pub upstream_proxy: String,
     pub status_check_interval: Duration,
     pub allow_private_urls: bool,
     pub auto_discover_upstream: bool,
@@ -122,7 +124,10 @@ impl Config {
         let max_body_mb = parse_usize("MAX_BODY_MB", 50)?.max(1);
         let max_download_mb = parse_usize("MAX_DOWNLOAD_MB", 20)?.max(1);
         let upstream_timeout = Duration::from_secs(parse_u64("UPSTREAM_TIMEOUT_SECS", 180)?.max(5));
+        let json_timeout = Duration::from_secs(parse_u64("JSON_TIMEOUT_SECS", 60)?.clamp(10, 180));
         let download_timeout = Duration::from_secs(parse_u64("DOWNLOAD_TIMEOUT_SECS", 30)?.max(3));
+        let upstream_proxy = crate::settings::validate_upstream_proxy(&env_or("UPSTREAM_PROXY", ""))
+            .map_err(|e| format!("Invalid UPSTREAM_PROXY: {e}"))?;
         let status_check_interval = Duration::from_secs(parse_u64("STATUS_CHECK_INTERVAL_SECS", 1800)?);
         let allow_private_urls = parse_bool(&env_or("ALLOW_PRIVATE_URLS", "false"));
         let auto_discover_upstream = parse_bool(&env_or("AUTO_DISCOVER_UPSTREAM", "true"));
@@ -157,7 +162,9 @@ impl Config {
             max_body_bytes: max_body_mb * 1024 * 1024,
             max_download_bytes: max_download_mb * 1024 * 1024,
             upstream_timeout,
+            json_timeout,
             download_timeout,
+            upstream_proxy,
             status_check_interval,
             allow_private_urls,
             auto_discover_upstream,

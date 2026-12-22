@@ -3,8 +3,10 @@ use crate::handlers::{handle_chat_completion, spawn_delete_sessions, AppState};
 use crate::openai::ChatCompletionRequest;
 use crate::request_log::LogFilter;
 use crate::session::RemoveOutcome;
-use crate::settings::{ApiKeyIdentity, RuntimeSettings, SettingsError};
-use crate::upstream::{sanitize_balance, sanitize_error_text, UpstreamError};
+use crate::settings::{
+    redact_proxy_url, validate_upstream_proxy, ApiKeyIdentity, RuntimeSettings, SettingsError,
+};
+use crate::upstream::{sanitize_balance, sanitize_error_text, UpstreamClient, UpstreamError};
 use crate::web_auth::{
     build_clear_cookie, build_session_cookie, client_ip, is_secure_request, session_cookie,
     validate_new_password, PasswordChangeError,
@@ -63,6 +65,7 @@ pub fn admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
             "/admin/api/settings",
             get(api_get_settings).put(api_update_settings),
         )
+        .route("/admin/api/proxy/test", post(api_test_proxy))
         .route(
             "/admin/api/logs",
             get(api_logs).delete(api_clear_logs),
@@ -551,7 +554,9 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
     };
 
     let snap = state.token_store.snapshot().await;
-    let (api_base_url, app_version) = state.upstream.meta_info().await;
+    let api_base_url = state.upstream.meta_info().await.0;
+    let app_version = state.upstream.meta_info().await.1;
+    let upstream_proxy = state.upstream.proxy_display().await;
     let (sessions_total, sessions_in_use) = state.pool.stats().await;
     let cached_models = state.upstream.cached_model_count().await;
     let settings = state.settings.snapshot().await;
@@ -565,6 +570,7 @@ async fn api_overview(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
         "balance": balance,
         "api_base_url": api_base_url,
         "app_version": app_version,
+        "upstream_proxy": upstream_proxy,
         "session_mode": settings.session_mode.as_str(),
         "sessions_total": sessions_total,
         "sessions_in_use": sessions_in_use,
@@ -916,6 +922,19 @@ async fn api_test_chat(
 // Runtime settings
 // ---------------------------------------------------------------------------
 
+fn redacted_settings_json(s: &RuntimeSettings) -> Value {
+    json!({
+        "session_mode": s.session_mode,
+        "max_sessions": s.max_sessions,
+        "session_ttl_secs": s.session_ttl_secs,
+        "delete_evicted_sessions": s.delete_evicted_sessions,
+        "default_web_search": s.default_web_search,
+        "model_cache_ttl_secs": s.model_cache_ttl_secs,
+        "upstream_proxy_configured": !s.upstream_proxy.is_empty(),
+        "upstream_proxy_display": redact_proxy_url(&s.upstream_proxy),
+    })
+}
+
 async fn api_get_settings(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -924,7 +943,7 @@ async fn api_get_settings(
         return resp;
     }
     let settings = state.settings.snapshot().await;
-    ok_json(json!({ "settings": settings }))
+    ok_json(json!({ "settings": redacted_settings_json(&settings) }))
 }
 
 #[derive(Deserialize)]
@@ -935,19 +954,9 @@ struct SettingsPayload {
     delete_evicted_sessions: bool,
     default_web_search: bool,
     model_cache_ttl_secs: u64,
-}
-
-impl From<SettingsPayload> for RuntimeSettings {
-    fn from(p: SettingsPayload) -> Self {
-        Self {
-            session_mode: p.session_mode,
-            max_sessions: p.max_sessions,
-            session_ttl_secs: p.session_ttl_secs,
-            delete_evicted_sessions: p.delete_evicted_sessions,
-            default_web_search: p.default_web_search,
-            model_cache_ttl_secs: p.model_cache_ttl_secs,
-        }
-    }
+    /// `None` keeps existing proxy; `Some("")` clears to direct; `Some(url)` sets new proxy.
+    #[serde(default)]
+    upstream_proxy: Option<String>,
 }
 
 async fn api_update_settings(
@@ -962,12 +971,35 @@ async fn api_update_settings(
         Ok(v) => v,
         Err(resp) => return resp,
     };
-    let new_settings: RuntimeSettings = req.into();
 
-    // Serialize validate -> persist -> live SessionPool/UpstreamClient updates so two
-    // concurrent settings PUTs can never apply live limits in a different order than the
-    // values written to disk.
+    // Serialize validate -> client build -> persist -> live SessionPool/UpstreamClient updates
+    // so concurrent settings PUTs never apply live limits or proxy clients out of order.
     let _apply_guard = state.settings_apply_lock.lock().await;
+    let current = state.settings.snapshot().await;
+    let raw_proxy = req.upstream_proxy.unwrap_or(current.upstream_proxy);
+    let validated_proxy = match validate_upstream_proxy(&raw_proxy) {
+        Ok(p) => p,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+    let new_http_client = match UpstreamClient::build_http_client(if validated_proxy.is_empty() {
+        None
+    } else {
+        Some(&validated_proxy)
+    }) {
+        Ok(c) => c,
+        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    };
+
+    let new_settings = RuntimeSettings {
+        session_mode: req.session_mode,
+        max_sessions: req.max_sessions,
+        session_ttl_secs: req.session_ttl_secs,
+        delete_evicted_sessions: req.delete_evicted_sessions,
+        default_web_search: req.default_web_search,
+        model_cache_ttl_secs: req.model_cache_ttl_secs,
+        upstream_proxy: validated_proxy,
+    };
+
     match state.settings.update(new_settings).await {
         Ok(updated) => {
             let evicted = state
@@ -983,10 +1015,49 @@ async fn api_update_settings(
             state
                 .upstream
                 .set_model_cache_ttl(Duration::from_secs(updated.model_cache_ttl_secs));
-            ok_json(json!({ "ok": true, "settings": updated }))
+            state
+                .upstream
+                .replace_http_client(new_http_client, redact_proxy_url(&updated.upstream_proxy))
+                .await;
+            ok_json(json!({ "ok": true, "settings": redacted_settings_json(&updated) }))
         }
         Err(err) => settings_error_response(err),
     }
+}
+
+#[derive(Default, Deserialize)]
+struct ProxyTestPayload {
+    #[serde(default)]
+    upstream_proxy: Option<String>,
+}
+
+async fn api_test_proxy(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = require_session(&state, &headers).await {
+        return resp;
+    }
+    let req: ProxyTestPayload = if body.is_empty() {
+        ProxyTestPayload::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                return err_json(
+                    StatusCode::BAD_REQUEST,
+                    format!(
+                        "请求体解析失败: {}",
+                        sanitize_error_text(&e.to_string())
+                    ),
+                );
+            }
+        }
+    };
+
+    let result = state.upstream.test_proxy(req.upstream_proxy.as_deref()).await;
+    ok_json(json!(result))
 }
 
 // ---------------------------------------------------------------------------

@@ -41,7 +41,7 @@
   3. **模型列表**：来自 `/chat/tmpl` 缓存，展示积分价格、图片/文件/思考能力与推理档位，支持搜索、强制刷新、一键带入在线测试。
   4. **会话池**：查看会话 ID、模型、作用域、轮次、空闲时间、是否使用中；支持删除单个空闲会话（同时在上游删除）与清空全部空闲会话。
   5. **在线测试（Playground）**：多轮对话（记录密钥名 `web-test`），可选模型 / 推理档位 / 系统提示词 / 流式 / 联网搜索，通过 FileReader 以 data URI 附加图片或文件；每条回复展示 TTFT、总耗时、会话命中/未命中、Tokens、花费遥测标签。
-  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 200 条请求日志与汇总；修改动态运行设置并立即生效；修改登录密码与退出登录。
+  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 200 条请求日志与汇总；修改动态运行设置（含**热更新 HTTP / HTTPS / SOCKS5 / SOCKS5H 上游代理入口与连通性测试**）并立即生效；修改登录密码与退出登录。
 - **管理 API（除 login 外均需 `ai8_session` Cookie，无通配 CORS）**：
   - `POST /admin/api/login`、`POST /admin/api/logout`、`GET /admin/api/me`
   - `POST /admin/api/password`
@@ -50,7 +50,7 @@
   - `GET /admin/api/sessions`、`DELETE /admin/api/sessions/{id}`、`DELETE /admin/api/sessions`
   - `POST /admin/api/test-chat`（OpenAI Chat Completions 请求体；非流式通过 `X-AI8-*` 响应头回传遥测，流式在 `[DONE]` 前额外发送 `event: ai8_meta` 事件，保持 OpenAI SSE chunk 纯净）
   - `GET/POST /admin/api/keys`、`PATCH/DELETE /admin/api/keys/{id}`
-  - `GET/PUT /admin/api/settings`
+  - `GET/PUT /admin/api/settings`、`POST /admin/api/proxy/test`
   - `GET/DELETE /admin/api/logs`（支持 `?model=&key_name=&status=`，返回 `{summary, logs}` 按时间倒序）
 - 旧的 `ADMIN_KEY` 接口 `POST /admin/token`、`GET /admin/status` 保持兼容不变。
 
@@ -91,11 +91,12 @@
 | `DEFAULT_WEB_SEARCH` | `false` | 请求未显式指定时默认是否开启联网搜索 |
 | `MODEL_CACHE_TTL_SECS` | `300` | 模型列表缓存 TTL（1–86400，可热更新） |
 | `MAX_BODY_MB` / `MAX_DOWNLOAD_MB` | `50` / `20` | 请求体与下载限制 |
-| `UPSTREAM_TIMEOUT_SECS` / `DOWNLOAD_TIMEOUT_SECS` | `180` / `30` | 上游请求超时 |
+| `UPSTREAM_PROXY` | 空 | 可选上游出站代理（`http://` / `https://` / `socks5://` / `socks5h://`，可带 `user:pass@`）；初始值写入 `SETTINGS_FILE`，之后可在面板热更新与测速，密码始终脱敏 |
+| `UPSTREAM_TIMEOUT_SECS` / `JSON_TIMEOUT_SECS` / `DOWNLOAD_TIMEOUT_SECS` | `180` / `60` / `30` | 上游流式 / JSON 管理 / 附件下载超时 |
 | `STATUS_CHECK_INTERVAL_SECS` | `1800` | 后台 Token 存活检查间隔（0 关闭） |
 | `RUST_LOG` | `info` | 日志级别 |
 
-> 注：`SESSION_MODE`、`MAX_SESSIONS`、`SESSION_TTL_SECS`、`DELETE_EVICTED_SESSIONS`、`DEFAULT_WEB_SEARCH`、`MODEL_CACHE_TTL_SECS` 仅在 `SETTINGS_FILE` 不存在时作为初始值写入；之后在面板保存的值持久化生效，重启后以文件为准。环境变量的越界值会被夹紧到上述范围，并与 `PUT /admin/api/settings` 共用同一组上限常量。
+> 注：`SESSION_MODE`、`MAX_SESSIONS`、`SESSION_TTL_SECS`、`DELETE_EVICTED_SESSIONS`、`DEFAULT_WEB_SEARCH`、`MODEL_CACHE_TTL_SECS`、`UPSTREAM_PROXY` 仅在 `SETTINGS_FILE` 不存在时作为初始值写入；之后在面板保存的值持久化生效，重启后以文件为准。环境变量的越界值会被夹紧到上述范围，并与 `PUT /admin/api/settings` 共用同一组上限常量。
 
 ## 接口与凭证说明
 

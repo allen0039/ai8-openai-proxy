@@ -70,6 +70,7 @@ async fn main() {
         delete_evicted_sessions: config.delete_evicted_sessions,
         default_web_search: config.default_web_search,
         model_cache_ttl_secs: config.model_cache_ttl.as_secs(),
+        upstream_proxy: config.upstream_proxy.clone(),
     };
     let settings = Arc::new(
         SettingsStore::load(
@@ -81,13 +82,22 @@ async fn main() {
     );
     let current_settings = settings.snapshot().await;
 
-    let upstream = match UpstreamClient::new(&config, Arc::clone(&token_store)) {
+    let upstream = match UpstreamClient::new(
+        &config,
+        Arc::clone(&token_store),
+        &current_settings.upstream_proxy,
+    ) {
         Ok(u) => u,
         Err(msg) => {
             error!("Failed initializing upstream client: {msg}");
             std::process::exit(1);
         }
     };
+    let proxy_label = upstream.proxy_display().await;
+    info!(
+        proxy = if proxy_label.is_empty() { "direct" } else { proxy_label.as_str() },
+        "Upstream HTTP client initialized"
+    );
     upstream.set_model_cache_ttl(Duration::from_secs(
         current_settings.model_cache_ttl_secs.max(1),
     ));
