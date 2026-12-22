@@ -1,0 +1,19 @@
+services:
+  ai8-openai-proxy:
+    image: ghcr.io/allen0039/ai8-openai-proxy:latest
+    container_name: ai8-openai-proxy
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      # Bind to localhost when behind Caddy / Nginx / Cloudflare Tunnel
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ai8_data:/data
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+
+volumes:
+  ai8_data:

@@ -1,0 +1,5 @@
+/target
+.env
+data/
+*.log
+.DS_Store

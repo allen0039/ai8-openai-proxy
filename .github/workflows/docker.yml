@@ -1,0 +1,363 @@
+name: CI & Docker Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+    branches: [main, master]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run cargo test
+        run: cargo test --all-targets
+
+      - name: Run cargo clippy
+        run: cargo clippy --all-targets
+
+  docker:
+    needs: test
+    # Runs on pushes to main/master and on strict vX.Y.Z tag pushes; skipped on pull requests
+    # and on automatic release commits ("chore(release): ...") to avoid a release loop.
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) &&
+      !(startsWith(github.ref, 'refs/heads/') && startsWith(github.event.head_commit.message, 'chore(release):'))
+    runs-on: ubuntu-latest
+    # Repository-wide serialization: a tag push and a main push can never allocate/build or
+    # promote the same version at the same time. The test job above stays per-ref.
+    concurrency:
+      group: docker-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CARGO_VERSION="$(awk '
+            /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+            in_package && !done && /^[[:space:]]*version[[:space:]]*=/ {
+              line = $0
+              sub(/^[^"]*"/, "", line)
+              sub(/".*/, "", line)
+              print line
+              done = 1
+            }
+          ' Cargo.toml)"
+          if ! [[ "$CARGO_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Could not read a semver version from [package] in Cargo.toml (got '${CARGO_VERSION}')" >&2
+            exit 1
+          fi
+
+          REF_TYPE="${GITHUB_REF_TYPE:-branch}"
+          if [ "$REF_TYPE" = "tag" ]; then
+            # A tag push is authoritative: use exactly the pushed tag and never inspect
+            # other tags/move HEAD. Invalid tag names abort the job.
+            TAG="${GITHUB_REF_NAME}"
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Refusing to release invalid tag name '${TAG}' (expected vX.Y.Z)" >&2
+              exit 1
+            fi
+            VERSION="${TAG#v}"
+            TAGGED=true
+          else
+            # Rerun idempotency: if HEAD is already tagged with a strict release tag, OR if
+            # HEAD's direct child is an automatic "chore(release): vX.Y.Z" commit that is
+            # tagged (a GitHub Actions rerun keeps checkout at the original parent event SHA),
+            # reuse that exact version so promotion can resume idempotently.
+            HEAD_RELEASE_TAG="$(git tag --points-at HEAD --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+            if [ -z "$HEAD_RELEASE_TAG" ]; then
+              HEAD_SHA="$(git rev-parse HEAD)"
+              git fetch origin "${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+              BRANCH_TIP="$(git rev-parse "origin/${GITHUB_REF_NAME}" 2>/dev/null || true)"
+              if [ -n "$BRANCH_TIP" ] && [ "$BRANCH_TIP" != "$HEAD_SHA" ]; then
+                TIP_PARENT="$(git rev-parse "${BRANCH_TIP}^1" 2>/dev/null || true)"
+                TIP_SUBJECT="$(git log -1 --format=%s "${BRANCH_TIP}" 2>/dev/null || true)"
+                if [ "$TIP_PARENT" = "$HEAD_SHA" ]; then
+                  for t in $(git tag --points-at "$BRANCH_TIP" --list 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -Vr); do
+                    if [[ "$TIP_SUBJECT" == "chore(release): ${t}"* ]]; then
+                      HEAD_RELEASE_TAG="$t"
+                      break
+                    fi
+                  done
+                fi
+              fi
+            fi
+            if [ -n "$HEAD_RELEASE_TAG" ]; then
+              VERSION="${HEAD_RELEASE_TAG#v}"
+              echo "Detected existing release tag ${HEAD_RELEASE_TAG} for this event commit; reusing version ${VERSION} for idempotent promotion."
+            else
+              # Branch run: bypass the highest *strict semver* tag; ignore tags like vfoo.
+              LATEST_TAG="$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+              if [ -n "$LATEST_TAG" ]; then
+                BASE="${LATEST_TAG#v}"
+                MAJOR="${BASE%%.*}"
+                REST="${BASE#*.}"
+                MINOR="${REST%%.*}"
+                PATCH="${REST#*.}"
+                PATCH="${PATCH%%-*}"
+                PATCH="${PATCH%%+*}"
+                [[ "$MAJOR" =~ ^[0-9]+$ ]] || MAJOR=0
+                [[ "$MINOR" =~ ^[0-9]+$ ]] || MINOR=0
+                [[ "$PATCH" =~ ^[0-9]+$ ]] || PATCH=0
+                PATCH=$((10#$PATCH + 1))
+                VERSION="${MAJOR}.${MINOR}.${PATCH}"
+              else
+                # No release tag yet: start from Cargo.toml (currently 0.1.1).
+                VERSION="$CARGO_VERSION"
+              fi
+              # Never reuse an existing tag.
+              while git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null 2>&1; do
+                IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+                PATCH="${PATCH%%-*}"
+                PATCH="${PATCH%%+*}"
+                [[ "$MAJOR" =~ ^[0-9]+$ ]] || MAJOR=0
+                [[ "$MINOR" =~ ^[0-9]+$ ]] || MINOR=0
+                [[ "$PATCH" =~ ^[0-9]+$ ]] || PATCH=0
+                PATCH=$((10#$PATCH + 1))
+                VERSION="${MAJOR}.${MINOR}.${PATCH}"
+              done
+            fi
+            TAG="v${VERSION}"
+            TAGGED=false
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Resolved version '${VERSION}' is not strict semver" >&2
+            exit 1
+          fi
+
+          # Keep Cargo.toml in sync BEFORE building so env!("CARGO_PKG_VERSION") in the
+          # binary equals the release version. Only the [package] version is touched.
+          awk -v ver="${VERSION}" '
+            /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+            in_package && !done && /^[[:space:]]*version[[:space:]]*=/ {
+              print "version = \"" ver "\""
+              done = 1
+              next
+            }
+            { print }
+          ' Cargo.toml > Cargo.toml.tmp
+          mv Cargo.toml.tmp Cargo.toml
+
+          PACKAGE_VERSION="$(awk '
+            /^[[:space:]]*\[/ { in_package = ($0 ~ /^[[:space:]]*\[package\][[:space:]]*$/) }
+            in_package && !done && /^[[:space:]]*version[[:space:]]*=/ {
+              line = $0
+              sub(/^[^"]*"/, "", line)
+              sub(/".*/, "", line)
+              print line
+              done = 1
+            }
+          ' Cargo.toml)"
+          if [ "$PACKAGE_VERSION" != "$VERSION" ]; then
+            echo "Failed to update [package] version in Cargo.toml to ${VERSION} (got '${PACKAGE_VERSION}')" >&2
+            exit 1
+          fi
+
+          {
+            echo "version=${VERSION}"
+            echo "tag=${TAG}"
+            echo "tagged=${TAGGED}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION} (tag=${TAG}, tagged=${TAGGED}, ref_type=${REF_TYPE})"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prepare candidate image reference
+        id: candidate
+        shell: bash
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          echo "ref=${REGISTRY}/${IMAGE_NAME}:sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      # Build the candidate under a content-addressed sha tag only. Official version
+      # aliases are promoted later, and only after the guarded Git decision succeeds.
+      - name: Build and push candidate image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.candidate.outputs.ref }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.version.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # Guarded Git release decision. A stale branch run (branch moved during the build)
+      # or a tag whose remote ref no longer matches this checkout never gets to publish
+      # official aliases. `publish=true` is the only path to the promote step.
+      - name: Guard release state
+        id: release
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          publish=false
+
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            if [ "$GITHUB_REF_NAME" != "$TAG" ]; then
+              echo "::warning::Checked-out tag '${GITHUB_REF_NAME}' does not match resolved tag '${TAG}'; skipping release promotion."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            git fetch --force origin "refs/tags/${GITHUB_REF_NAME}"
+            REMOTE_COMMIT="$(git rev-parse 'FETCH_HEAD^{commit}')"
+            HEAD_COMMIT="$(git rev-parse HEAD)"
+            if [ "$REMOTE_COMMIT" != "$HEAD_COMMIT" ]; then
+              echo "::warning::Remote tag ${GITHUB_REF_NAME} no longer points at this commit; skipping release promotion."
+            else
+              publish=true
+            fi
+          else
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+            # Re-check the branch tip *after* the image build. If another commit landed,
+            # allow recovery ONLY when the branch tip is the exact automatic release commit
+            # for this version whose first parent is our checked-out event SHA (i.e. a
+            # GitHub Actions rerun after a prior run tagged but failed to promote aliases).
+            git fetch origin "${GITHUB_REF_NAME}"
+            LOCAL_SHA="$(git rev-parse HEAD)"
+            REMOTE_SHA="$(git rev-parse "origin/${GITHUB_REF_NAME}")"
+            if [ "$LOCAL_SHA" != "$REMOTE_SHA" ]; then
+              REMOTE_PARENT="$(git rev-parse "${REMOTE_SHA}^1" 2>/dev/null || true)"
+              REMOTE_SUBJECT="$(git log -1 --format=%s "${REMOTE_SHA}" 2>/dev/null || true)"
+              if [ "$REMOTE_PARENT" = "$LOCAL_SHA" ] && [[ "$REMOTE_SUBJECT" == "chore(release): v${VERSION}"* ]]; then
+                if git ls-remote --exit-code --refs --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+                  git fetch --force origin "refs/tags/v${VERSION}"
+                  REMOTE_TAG_COMMIT="$(git rev-parse 'FETCH_HEAD^{commit}')"
+                  if [ "$REMOTE_TAG_COMMIT" = "$REMOTE_SHA" ]; then
+                    echo "Branch tip is the exact release commit for v${VERSION} (parent=${LOCAL_SHA}); promoting aliases idempotently."
+                    echo "publish=true" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  echo "::warning::Tag v${VERSION} points to ${REMOTE_TAG_COMMIT}, not release commit ${REMOTE_SHA}; refusing to promote aliases."
+                  echo "publish=false" >> "$GITHUB_OUTPUT"
+                  exit 0
+                fi
+              fi
+              echo "::warning::Branch ${GITHUB_REF_NAME} advanced during the release build; skipping release commit/tag and version aliases."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            # Idempotent rerun: a previous run may already have created the release
+            # commit/tag and then failed during imagetools promotion. If the existing tag
+            # is exactly this HEAD, skip re-committing/re-tagging and promote aliases.
+            if git ls-remote --exit-code --refs --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+              git fetch --force origin "refs/tags/v${VERSION}"
+              REMOTE_TAG_COMMIT="$(git rev-parse 'FETCH_HEAD^{commit}')"
+              if [ "$REMOTE_TAG_COMMIT" = "$(git rev-parse HEAD)" ]; then
+                echo "Tag v${VERSION} already points at HEAD; promoting aliases idempotently."
+                echo "publish=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::warning::Tag v${VERSION} exists on origin at a different commit; refusing to overwrite it or promote aliases."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if ! git diff --quiet -- Cargo.toml; then
+              git add Cargo.toml
+              git commit -m "chore(release): v${VERSION} [skip ci]"
+            fi
+
+            if ! git push origin "HEAD:refs/heads/${GITHUB_REF_NAME}"; then
+              echo "::warning::Branch ${GITHUB_REF_NAME} advanced while publishing the release commit; skipping tag and version aliases."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+
+            if git ls-remote --exit-code --refs --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+              # Idempotent rerun: if the existing tag points at exactly this HEAD (for
+              # example a previous run tagged but failed during imagetools promotion),
+              # promote aliases without re-committing or re-tagging. A tag pointing at a
+              # different commit must never be overwritten.
+              git fetch --force origin "refs/tags/v${VERSION}"
+              REMOTE_TAG_COMMIT="$(git rev-parse 'FETCH_HEAD^{commit}')"
+              if [ "$REMOTE_TAG_COMMIT" = "$(git rev-parse HEAD)" ]; then
+                echo "Tag v${VERSION} already points at HEAD; promoting aliases idempotently."
+                echo "publish=true" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              echo "::warning::Tag v${VERSION} exists on origin at a different commit; refusing to overwrite it or promote aliases."
+              echo "publish=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if ! git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+              git tag -a "v${VERSION}" -m "Release v${VERSION}"
+            fi
+            if git push origin "refs/tags/v${VERSION}"; then
+              publish=true
+            else
+              echo "::warning::Failed to push v${VERSION}; skipping version aliases."
+            fi
+          fi
+
+          echo "publish=${publish}" >> "$GITHUB_OUTPUT"
+
+      # Instant manifest copies (no rebuild). Only runs for this repository-wide serialized
+      # run after the guarded Git decision, so a stale branch can never overwrite an
+      # official :X.Y.Z, :vX.Y.Z, or :latest tag.
+      - name: Promote release aliases
+        if: steps.release.outputs.publish == 'true'
+        shell: bash
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          CANDIDATE: ${{ steps.candidate.outputs.ref }}
+          IS_DEFAULT_BRANCH: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
+        run: |
+          set -euo pipefail
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+          ARGS=(-t "${IMAGE}:${VERSION}" -t "${IMAGE}:${TAG}")
+          if [ "$IS_DEFAULT_BRANCH" = "true" ]; then
+            ARGS+=(-t "${IMAGE}:latest")
+          fi
+          docker buildx imagetools create "${ARGS[@]}" "${CANDIDATE}"
+          if [ "$IS_DEFAULT_BRANCH" = "true" ]; then
+            echo "Promoted ${CANDIDATE} to ${VERSION}, ${TAG}, latest"
+          else
+            echo "Promoted ${CANDIDATE} to ${VERSION}, ${TAG}"
+          fi
