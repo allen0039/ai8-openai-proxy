@@ -7,19 +7,22 @@ WORKDIR /app
 # Cache dependencies first
 COPY Cargo.toml ./
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs \
-    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release \
+    && target="$(rustc -vV | sed -n 's/^host: //p')" \
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target "$target" \
     && rm -rf src
 
 # Build actual binary
 COPY src ./src
 RUN touch src/main.rs \
-    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release \
+    && target="$(rustc -vV | sed -n 's/^host: //p')" \
+    && RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target "$target" \
+    && mv "target/$target/release/ai8-openai-proxy" /ai8-openai-proxy \
     && mkdir -p /data \
     && chown 65532:65532 /data
 
 FROM scratch
 
-COPY --from=builder /app/target/release/ai8-openai-proxy /ai8-openai-proxy
+COPY --from=builder /ai8-openai-proxy /ai8-openai-proxy
 COPY --from=builder --chown=65532:65532 /data /data
 
 USER 65532:65532
