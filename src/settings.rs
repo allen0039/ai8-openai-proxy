@@ -107,18 +107,272 @@ pub fn redact_proxy_url(raw: &str) -> String {
         return "[invalid proxy]".to_string();
     };
     let host = url.host_str().unwrap_or("");
+    let username = percent_decode(url.username());
     let port_part = url.port().map(|p| format!(":{p}")).unwrap_or_default();
     if url.password().is_some() {
-        if !url.username().is_empty() {
-            format!("{}://{}:****@{}{}", url.scheme(), url.username(), host, port_part)
+        if !username.is_empty() {
+            format!("{}://{}:****@{}{}", url.scheme(), username, host, port_part)
         } else {
             format!("{}://:****@{}{}", url.scheme(), host, port_part)
         }
-    } else if !url.username().is_empty() {
-        format!("{}://{}@{}{}", url.scheme(), url.username(), host, port_part)
+    } else if !username.is_empty() {
+        format!("{}://{}@{}{}", url.scheme(), username, host, port_part)
     } else {
         format!("{}://{}{}", url.scheme(), host, port_part)
     }
+}
+
+/// Redacted structured representation of an upstream proxy URL for the Web UI.
+/// Never contains the raw password.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxyParts {
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
+    pub username: String,
+    pub has_password: bool,
+}
+
+/// Structured proxy input submitted by the Web UI.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProxyConfigInput {
+    /// `""` (direct), `"http"`, `"https"`, `"socks5"`, or `"socks5h"`.
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub password: Option<String>,
+    /// When `true` and `password` is empty/None, reuse the currently saved password
+    /// ONLY if `host`, `port`, and `username` match the saved proxy (prevents leaking
+    /// saved credentials to a different host/port/account).
+    #[serde(default)]
+    pub keep_password: bool,
+    /// Explicitly clear any saved password even if `keep_password` was set.
+    #[serde(default)]
+    pub clear_password: bool,
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Decodes `%XX` escapes, keeping literal `%` when the escape is malformed and
+/// replacing invalid UTF-8 lossily. Zero extra crates.
+pub fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_value(bytes[i + 1]), hex_value(bytes[i + 2])) {
+                decoded.push(hi * 16 + lo);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+/// Percent-encodes a username or password for the URL userinfo component, escaping
+/// every UTF-8 byte except RFC 3986 unreserved characters (`A-Z a-z 0-9 - . _ ~`).
+/// Unlike `Url::set_username` / `Url::set_password`, this also escapes a literal `%`
+/// (as `%25`), so credentials survive an encode/decode round-trip unchanged.
+pub fn percent_encode_userinfo(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &byte in input.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Splits a proxy URL into redacted structured parts for UI round-tripping.
+pub fn parse_proxy_parts(raw: &str) -> ProxyParts {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ProxyParts::default();
+    }
+    let Ok(url) = reqwest::Url::parse(trimmed) else {
+        return ProxyParts::default();
+    };
+    let host = url
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    ProxyParts {
+        scheme: url.scheme().to_string(),
+        host,
+        port: url.port_or_known_default(),
+        username: percent_decode(url.username()),
+        has_password: url.password().is_some(),
+    }
+}
+
+/// Assembles a validated proxy URL from structured fields, percent-encoding
+/// credentials automatically so users never have to escape special characters.
+pub fn build_proxy_url(
+    scheme: &str,
+    host: &str,
+    port: Option<u16>,
+    username: &str,
+    password: &str,
+) -> Result<String, String> {
+    let scheme = scheme.trim().to_ascii_lowercase();
+    if scheme.is_empty() {
+        return Ok(String::new());
+    }
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err("代理协议仅支持 http、https、socks5 或 socks5h".into());
+    }
+    if host.trim().len() > 255 {
+        return Err("代理地址长度不能超过 255 个字符".into());
+    }
+    let host_clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if host_clean.is_empty() {
+        return Err("代理地址不能为空".into());
+    }
+    if host_clean.contains("://") {
+        return Err("代理地址只填写 IP 或域名，不要包含协议前缀".into());
+    }
+    if host_clean
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("代理地址不能包含空白或控制字符".into());
+    }
+    if host_clean
+        .chars()
+        .any(|c| matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return Err("代理地址不能包含 /、?、# 或 @ 字符".into());
+    }
+    let host_for_url = if host_clean.contains(':') {
+        // A colon is only legal inside an IPv6 literal; anything else means the
+        // user pasted `host:port` into the address field.
+        if host_clean.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("IPv6 地址格式无效；端口请填写在端口字段中".into());
+        }
+        format!("[{host_clean}]")
+    } else {
+        host_clean.to_string()
+    };
+
+    let resolved_port = match port {
+        Some(p) => {
+            if p == 0 {
+                return Err("端口必须在 1 到 65535 之间".into());
+            }
+            p
+        }
+        None => match scheme.as_str() {
+            "socks5" | "socks5h" => return Err("SOCKS5 代理必须填写端口".into()),
+            "http" => 80,
+            _ => 443,
+        },
+    };
+
+    // Assemble the userinfo ourselves with a strict encoder: `rust-url` leaves a
+    // literal `%` in `set_username` / `set_password`, which would later be decoded
+    // back as a stray escape (`p%20c` -> `p c`). Encoding every reserved byte keeps
+    // `percent_decode` round-tripping exactly.
+    let userinfo = if !username.is_empty() || !password.is_empty() {
+        if username.chars().any(|c| c.is_control()) || password.chars().any(|c| c.is_control()) {
+            return Err("代理账号或密码不能包含控制字符".into());
+        }
+        let enc_user = percent_encode_userinfo(username);
+        let enc_pass = percent_encode_userinfo(password);
+        if !password.is_empty() {
+            format!("{enc_user}:{enc_pass}@")
+        } else if !username.is_empty() {
+            format!("{enc_user}@")
+        } else {
+            format!(":{enc_pass}@")
+        }
+    } else {
+        String::new()
+    };
+
+    let url = reqwest::Url::parse(&format!(
+        "{scheme}://{userinfo}{host_for_url}:{resolved_port}"
+    ))
+    .map_err(|_| "代理地址或端口格式无效".to_string())?;
+
+    validate_upstream_proxy(url.as_str())
+}
+
+/// Resolves structured Web UI input against the currently saved proxy, reusing a
+/// saved password only when the endpoint and account are unchanged.
+pub fn resolve_proxy_input(current_url: &str, input: &ProxyConfigInput) -> Result<String, String> {
+    let scheme = input.scheme.trim();
+    if scheme.is_empty() {
+        return Ok(String::new());
+    }
+
+    let resolved_password = if input.clear_password {
+        String::new()
+    } else if let Some(p) = input.password.as_deref().filter(|p| !p.is_empty()) {
+        p.to_string()
+    } else if input.keep_password {
+        // Build the canonical endpoint (no credentials) through the same validation
+        // and normalization used for the final URL, then compare parsed components.
+        // This treats equivalent IPv6 literals (`::1` vs `0:0:0:0:0:0:0:1` vs `[::1]`),
+        // host casing/punycode, and scheme-dependent default ports consistently.
+        let candidate = build_proxy_url(&input.scheme, &input.host, input.port, "", "")?;
+        let candidate = reqwest::Url::parse(&candidate)
+            .map_err(|_| "代理地址格式无效".to_string())?;
+        match reqwest::Url::parse(current_url.trim()) {
+            Ok(current) => {
+                let host_matches = match (current.host_str(), candidate.host_str()) {
+                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                    _ => false,
+                };
+                let port_matches =
+                    current.port_or_known_default() == candidate.port_or_known_default();
+                let user_matches = percent_decode(current.username()) == input.username;
+                if host_matches && port_matches && user_matches {
+                    current.password().map(percent_decode).unwrap_or_default()
+                } else if current.password().is_some() {
+                    return Err(
+                        "修改代理地址、端口或用户名时，请重新输入密码或勾选清除已保存密码".into(),
+                    );
+                } else {
+                    String::new()
+                }
+            }
+            Err(_) => String::new(),
+        }
+    } else {
+        String::new()
+    };
+
+    build_proxy_url(
+        &input.scheme,
+        &input.host,
+        input.port,
+        &input.username,
+        &resolved_password,
+    )
 }
 
 fn default_enabled() -> bool {
@@ -605,6 +859,284 @@ mod tests {
         );
         assert_eq!(redact_proxy_url(""), "");
         assert_eq!(redact_proxy_url("not-a-url"), "[invalid proxy]");
+    }
+
+    fn cfg(
+        scheme: &str,
+        host: &str,
+        port: Option<u16>,
+        username: &str,
+        password: Option<&str>,
+        keep: bool,
+        clear: bool,
+    ) -> ProxyConfigInput {
+        ProxyConfigInput {
+            scheme: scheme.trim().to_string(),
+            host: host.to_string(),
+            port,
+            username: username.to_string(),
+            password: password.map(str::to_string),
+            keep_password: keep,
+            clear_password: clear,
+        }
+    }
+
+    #[test]
+    fn build_proxy_url_from_structured_fields() {
+        // Direct mode ignores every other field.
+        assert_eq!(
+            build_proxy_url("", "ignored", Some(1), "u", "p").unwrap(),
+            ""
+        );
+        assert_eq!(
+            build_proxy_url("socks5h", "hk.example.com", Some(1080), "alice", "s3cret").unwrap(),
+            "socks5h://alice:s3cret@hk.example.com:1080"
+        );
+        assert_eq!(
+            build_proxy_url("socks5", "1.2.3.4", Some(1080), "", "").unwrap(),
+            "socks5://1.2.3.4:1080"
+        );
+        assert_eq!(
+            build_proxy_url("socks5", "::1", Some(1080), "", "").unwrap(),
+            "socks5://[::1]:1080"
+        );
+
+        // http/https fall back to their default ports and stay valid for .env use.
+        let http = build_proxy_url("HTTP", "proxy.example.com", None, "", "").unwrap();
+        assert!(http.starts_with("http://proxy.example.com"));
+        assert!(validate_upstream_proxy(&http).is_ok());
+        let https = build_proxy_url("https", "proxy.example.com", None, "alice", "").unwrap();
+        assert!(https.starts_with("https://alice@proxy.example.com"));
+        assert!(validate_upstream_proxy(&https).is_ok());
+
+        // Credentials with characters that would otherwise break a hand-written URL
+        // are percent-encoded automatically.
+        let special = build_proxy_url(
+            "socks5h",
+            "hk.example.com",
+            Some(1080),
+            "user@name:1",
+            "p@ss:w/ord#1?a=b%20c",
+        )
+        .unwrap();
+        assert!(special.starts_with("socks5h://"));
+        assert!(special.ends_with("@hk.example.com:1080"));
+        assert!(!special.contains(' '));
+        assert!(validate_upstream_proxy(&special).is_ok());
+        assert!(reqwest::Proxy::all(&special).is_ok());
+        let parsed = reqwest::Url::parse(&special).unwrap();
+        assert_eq!(percent_decode(parsed.username()), "user@name:1");
+        assert_eq!(
+            percent_decode(parsed.password().unwrap()),
+            "p@ss:w/ord#1?a=b%20c"
+        );
+        // The literal `%20` must be encoded as `%2520`, not left as a space escape.
+        assert!(
+            special.contains("%2520"),
+            "literal % must be percent-encoded: {special}"
+        );
+
+        // Rejections: bad scheme, missing SOCKS port, host:port pasted into the host
+        // field, malformed IPv6, emptiness, whitespace, protocol prefix, path, port 0,
+        // and control characters in credentials.
+        assert!(build_proxy_url("ftp", "h", Some(21), "", "").is_err());
+        assert!(build_proxy_url("socks5", "h", None, "", "").is_err());
+        assert!(build_proxy_url("socks5h", "h", None, "", "").is_err());
+        assert!(build_proxy_url("socks5", "host:1080", Some(1080), "", "").is_err());
+        assert!(build_proxy_url("socks5", "::gg", Some(1080), "", "").is_err());
+        assert!(build_proxy_url("http", "   ", None, "", "").is_err());
+        assert!(build_proxy_url("http", "a b", None, "", "").is_err());
+        assert!(build_proxy_url("http", "http://x", None, "", "").is_err());
+        assert!(build_proxy_url("http", "x/path", None, "", "").is_err());
+        assert!(build_proxy_url("http", "x", Some(0), "", "").is_err());
+        assert!(build_proxy_url("http", "x", Some(80), "u\n", "").is_err());
+        assert!(build_proxy_url("http", "x", Some(80), "", "p\n").is_err());
+    }
+
+    #[test]
+    fn parse_proxy_parts_decodes_username_without_password() {
+        let parts = parse_proxy_parts("socks5h://al%40ice:p%40ss@hk.example.com:1080");
+        assert_eq!(parts.scheme, "socks5h");
+        assert_eq!(parts.host, "hk.example.com");
+        assert_eq!(parts.port, Some(1080));
+        assert_eq!(parts.username, "al@ice");
+        assert!(parts.has_password);
+        // The redacted parts never carry the raw password value.
+        assert!(!format!("{parts:?}").contains("p@ss"));
+
+        assert_eq!(parse_proxy_parts("   "), ProxyParts::default());
+        assert_eq!(parse_proxy_parts("not-a-url"), ProxyParts::default());
+
+        let v6 = parse_proxy_parts("socks5://[::1]:1080");
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, Some(1080));
+
+        let plain = parse_proxy_parts("https://proxy.example.com");
+        assert_eq!(plain.port, Some(443));
+        assert_eq!(plain.username, "");
+        assert!(!plain.has_password);
+
+        // Redacted display decodes the username but never leaks the password.
+        assert_eq!(
+            redact_proxy_url("socks5h://al%40ice:p%40ss@hk.example.com:1080"),
+            "socks5h://al@ice:****@hk.example.com:1080"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_input_keeps_password_only_for_same_endpoint() {
+        let current = "socks5h://alice:p%40ss@hk.example.com:1080";
+
+        // socks5h -> socks5 with the same host/port/username keeps the saved password.
+        let switched = resolve_proxy_input(
+            current,
+            &cfg(
+                "socks5",
+                "hk.example.com",
+                Some(1080),
+                "alice",
+                None,
+                true,
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(switched.starts_with("socks5://alice:"));
+        assert!(switched.ends_with("@hk.example.com:1080"));
+        let switched_url = reqwest::Url::parse(&switched).unwrap();
+        assert_eq!(percent_decode(switched_url.password().unwrap()), "p@ss");
+
+        // Changing the host, username, or port must never carry credentials over.
+        for (host, port, username) in [
+            ("evil.example.com", Some(1080u16), "alice"),
+            ("hk.example.com", Some(1080u16), "bob"),
+            ("hk.example.com", Some(1081u16), "alice"),
+        ] {
+            let err = resolve_proxy_input(
+                current,
+                &cfg("socks5h", host, port, username, None, true, false),
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("重新输入密码"),
+                "unexpected error for {host}/{port:?}/{username}: {err}"
+            );
+        }
+
+        // clear_password removes the saved credential.
+        assert_eq!(
+            resolve_proxy_input(
+                current,
+                &cfg(
+                    "socks5h",
+                    "hk.example.com",
+                    Some(1080),
+                    "alice",
+                    None,
+                    true,
+                    true,
+                ),
+            )
+            .unwrap(),
+            "socks5h://alice@hk.example.com:1080"
+        );
+
+        // A newly typed password always wins and is encoded automatically.
+        let typed = resolve_proxy_input(
+            current,
+            &cfg(
+                "socks5h",
+                "hk.example.com",
+                Some(1080),
+                "alice",
+                Some("n@w:p/w"),
+                false,
+                false,
+            ),
+        )
+        .unwrap();
+        assert!(validate_upstream_proxy(&typed).is_ok());
+        let typed_url = reqwest::Url::parse(&typed).unwrap();
+        assert_eq!(percent_decode(typed_url.password().unwrap()), "n@w:p/w");
+
+        // Switching to direct clears everything.
+        assert_eq!(
+            resolve_proxy_input(current, &cfg("", "", None, "", None, true, false)).unwrap(),
+            ""
+        );
+
+        // Empty username and password build an unauthenticated proxy.
+        assert_eq!(
+            resolve_proxy_input(
+                current,
+                &cfg("socks5h", "hk.example.com", Some(1080), "", None, false, false),
+            )
+            .unwrap(),
+            "socks5h://hk.example.com:1080"
+        );
+
+        // Without a saved password, a changed endpoint is not an error.
+        assert_eq!(
+            resolve_proxy_input(
+                "socks5h://hk.example.com:1080",
+                &cfg(
+                    "socks5h",
+                    "other.example.com",
+                    Some(1080),
+                    "",
+                    None,
+                    true,
+                    false,
+                ),
+            )
+            .unwrap(),
+            "socks5h://other.example.com:1080"
+        );
+    }
+
+    #[test]
+    fn userinfo_percent_encoding_round_trips_exactly() {
+        let username = "user name%20%25@:/?#ü";
+        let password = "p%20%25 @:/?# 密码";
+        let url = build_proxy_url("socks5h", "hk.example.com", Some(1080), username, password)
+            .unwrap();
+        assert!(!url.contains(' '));
+        assert!(url.contains("%2520"), "literal % must be encoded: {url}");
+        assert!(url.contains("%E5%AF%86"), "unicode must be UTF-8 encoded: {url}");
+        assert!(validate_upstream_proxy(&url).is_ok());
+        assert!(reqwest::Proxy::all(&url).is_ok());
+
+        let parsed = reqwest::Url::parse(&url).unwrap();
+        assert_eq!(percent_decode(parsed.username()), username);
+        assert_eq!(percent_decode(parsed.password().unwrap()), password);
+    }
+
+    #[test]
+    fn resolve_proxy_input_matches_equivalent_ipv6_forms() {
+        let current = "socks5://alice:p%40ss@[0:0:0:0:0:0:0:1]:1080";
+        let resolved = resolve_proxy_input(
+            current,
+            &cfg("socks5h", "::1", Some(1080), "alice", None, true, false),
+        )
+        .unwrap();
+        assert_eq!(resolved, "socks5h://alice:p%40ss@[::1]:1080");
+        let parsed = reqwest::Url::parse(&resolved).unwrap();
+        assert_eq!(parsed.host_str(), Some("[::1]"));
+        assert_eq!(percent_decode(parsed.password().unwrap()), "p@ss");
+    }
+
+    #[test]
+    fn resolve_proxy_input_matches_socks_mixed_case_host() {
+        let current = "socks5://alice:p%40ss@hk.example.com:1080";
+        let resolved = resolve_proxy_input(
+            current,
+            &cfg("socks5h", "HK.Example.COM", Some(1080), "alice", None, true, false),
+        )
+        .unwrap();
+        let parsed = reqwest::Url::parse(&resolved).unwrap();
+        assert_eq!(parsed.scheme(), "socks5h");
+        assert_eq!(parsed.host_str(), Some("HK.Example.COM"));
+        assert_eq!(percent_decode(parsed.password().unwrap()), "p@ss");
     }
 
     #[tokio::test]

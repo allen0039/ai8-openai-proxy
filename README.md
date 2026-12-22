@@ -31,8 +31,8 @@
 ## Web 控制面板 `/admin`
 
 - 访问 `https://your-proxy.example.com/admin`，使用 `WEB_USERNAME`（默认 `admin`）与 `WEB_PASSWORD` 登录。
-- **首次启动**：`AUTH_FILE`（默认 `/data/auth.json`）不存在时必须设置 `WEB_PASSWORD`；启动后用户名 + 密码哈希（PBKDF2-HMAC-SHA256，随机盐，10 万次迭代，文件权限 `0600`，原子写入）持久化到 `AUTH_FILE`，之后修改 `WEB_PASSWORD` 环境变量不再覆盖已持久化密码，请在面板「日志与设置 → 账户与密码」中修改。
-- **登录保护**：Cookie `ai8_session`（`HttpOnly; SameSite=Lax; Path=/admin`，HTTPS 反代下附加 `Secure`）；同一 IP 5 分钟内连续失败 10 次返回 `429`（并发 PBKDF2 校验限制为 4 个，超出时立即 `429` 不排队；失败额度在哈希计算前原子预占，且校验许可随哈希任务持有到 PBKDF2 真正结束，客户端断开也不会提前释放；`/admin/api/login` 与 `/admin/api/password` 请求体上限 4 KiB）；`TRUST_PROXY=false` 时只使用 TCP 对端 IP，为 `true` 时才严格解析 `X-Forwarded-For` / `X-Real-IP`；修改密码后递增凭据代数并注销其他全部会话，当前浏览器换发新的会话 Cookie，进行中的旧登录无法创建会话。
+- **首次启动**：`AUTH_FILE`（默认 `/data/auth.json`）不存在时必须设置 `WEB_PASSWORD`；启动后用户名 + 密码哈希（PBKDF2-HMAC-SHA256，随机盐，10 万次迭代，文件权限 `0600`，原子写入）持久化到 `AUTH_FILE`，之后修改 `WEB_PASSWORD` 环境变量不再覆盖已持久化密码，请在面板「日志与设置 → 账户与密码」中修改用户名或密码（可只填当前密码 + 新用户名来仅改用户名）。
+- **登录保护**：Cookie `ai8_session`（`HttpOnly; SameSite=Lax; Path=/admin`，HTTPS 反代下附加 `Secure`）；同一 IP 5 分钟内连续失败 10 次返回 `429`（并发 PBKDF2 校验限制为 4 个，超出时立即 `429` 不排队；失败额度在哈希计算前原子预占，且校验许可随哈希任务持有到 PBKDF2 真正结束，客户端断开也不会提前释放；`/admin/api/login` 与 `/admin/api/password` 请求体上限 4 KiB）；`TRUST_PROXY=false` 时只使用 TCP 对端 IP，为 `true` 时才严格解析 `X-Forwarded-For` / `X-Real-IP`；修改用户名或密码都会递增凭据代数并注销其他全部会话，当前浏览器换发新的会话 Cookie，进行中的旧登录无法创建会话。
 - **CSRF 防护**：`/admin/api/*` 的 `POST` / `PUT` / `PATCH` / `DELETE` 在携带 `Origin` 时，必须可读且格式合法；规范化 `(scheme, host, 有效端口)` 后与 `Host`（`TRUST_PROXY=true` 时优先首个合法 `X-Forwarded-Host`；仅在该模式下按合法 `X-Forwarded-Proto` 取得 scheme，否则按二进制自身明文 HTTP 监听严格期望 `http`，直连时 `https` Origin 一律拒绝）完全一致，否则返回 `403`（不可读 / 重复 / 畸形 `Origin` 同样拒绝，不会当作缺失）。
 - **边界校验**：环境变量与 `PUT /admin/api/settings` 共用同一组上限常量——`MAX_SESSIONS` 1–4096、`SESSION_TTL_SECS` 0–2592000（0 永不过期）、`MODEL_CACHE_TTL_SECS` 1–86400；`.env` 中越界值会被夹紧到合法范围。
 - **面板功能（6 个标签页）**：
@@ -41,7 +41,8 @@
   3. **模型列表**：来自 `/chat/tmpl` 缓存，展示积分价格、图片/文件/思考能力与推理档位，支持搜索、强制刷新、一键带入在线测试。
   4. **会话池**：查看会话 ID、模型、作用域、轮次、空闲时间、是否使用中；支持删除单个空闲会话（同时在上游删除）与清空全部空闲会话。
   5. **在线测试（Playground）**：多轮对话（记录密钥名 `web-test`），可选模型 / 推理档位 / 系统提示词 / 流式 / 联网搜索，通过 FileReader 以 data URI 附加图片或文件；每条回复展示 TTFT、总耗时、会话命中/未命中、Tokens、花费遥测标签。
-  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 200 条请求日志与汇总；修改动态运行设置（含**热更新 HTTP / HTTPS / SOCKS5 / SOCKS5H 上游代理入口与连通性测试**）并立即生效；修改登录密码与退出登录。
+  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 200 条请求日志与汇总；修改动态运行设置（含**热更新上游代理与连通性测试**）并立即生效；修改登录用户名 / 密码（可单独修改用户名或密码，也可同时修改）与退出登录。
+- **上游代理配置**：面板提供结构化表单——协议下拉框（直连 / SOCKS5H / SOCKS5 / HTTP / HTTPS）、IP 或域名、端口、可选账号与密码。账号密码中的 `@`、`:`、`/`、`#`、`?` 等特殊字符由服务端自动做 URL 编码，无需手动转义；已保存密码不会通过任何 API 返回，留空即保持不变（更换地址、端口或用户名时必须重新输入或勾选清除）。`.env` 的 `UPSTREAM_PROXY` 仍完全兼容，可直接填写完整代理 URL。
 - **管理 API（除 login 外均需 `ai8_session` Cookie，无通配 CORS）**：
   - `POST /admin/api/login`、`POST /admin/api/logout`、`GET /admin/api/me`
   - `POST /admin/api/password`

@@ -72,6 +72,8 @@ pub struct PasswordChange {
 pub enum PasswordChangeError {
     /// The submitted old password did not match the current credentials.
     InvalidPassword,
+    /// Submitted username/password failed format validation.
+    InvalidInput(String),
     /// Credentials, generation, or the initiating session changed during verification.
     AuthChanged,
     /// Persisting the new credential record failed.
@@ -177,6 +179,24 @@ pub fn validate_new_password(new_password: &str) -> Result<(), String> {
         return Err("新密码长度不能超过 256 个字符".into());
     }
     Ok(())
+}
+
+/// Validates a new username supplied through the Web UI, returning the trimmed value.
+///
+/// Unlike the persisted-record check, this strict check is only applied to *new*
+/// usernames, so an unusual pre-existing username in `AUTH_FILE` cannot block startup.
+pub fn validate_new_username(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("新用户名不能为空".into());
+    }
+    if trimmed.chars().count() > 64 {
+        return Err("新用户名长度不能超过 64 个字符".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("新用户名不能包含空白或控制字符".into());
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn new_session_token() -> String {
@@ -325,7 +345,7 @@ impl WebAuth {
             .ok()
     }
 
-    /// Changes the password as one serialized transition.
+    /// Changes the username and/or password as one serialized transition.
     ///
     /// The old password is verified against a **snapshotted** record/generation. Under the
     /// password transition lock the generation must still match and the initiating session
@@ -333,34 +353,78 @@ impl WebAuth {
     /// generation bumped, every session revoked, and a fresh session token issued. A
     /// concurrent second change therefore fails with [`PasswordChangeError::AuthChanged`]
     /// instead of overwriting the first out of order.
-    pub async fn change_password(
+    ///
+    /// `new_username` / `new_password` are optional so callers can change a username only,
+    /// a password only, or both at once. A blank/omitted value means "leave unchanged".
+    pub async fn change_credentials(
         &self,
         old_password: &str,
-        new_password: &str,
+        new_username: Option<&str>,
+        new_password: Option<&str>,
         current_session: &str,
     ) -> Result<PasswordChange, PasswordChangeError> {
+        let target_username = match new_username.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(
+                validate_new_username(raw).map_err(PasswordChangeError::InvalidInput)?,
+            ),
+            None => None,
+        };
+        let target_password = match new_password.filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                validate_new_password(raw).map_err(PasswordChangeError::InvalidInput)?;
+                Some(raw.to_string())
+            }
+            None => None,
+        };
+        if target_username.is_none() && target_password.is_none() {
+            return Err(PasswordChangeError::InvalidInput(
+                "请填写新用户名或新密码".to_string(),
+            ));
+        }
+
         let (old_record, expected_generation) = {
             let guard = self.state.read().await;
             (guard.record.clone(), guard.generation)
         };
+        // Authenticate before comparing usernames so an unauthenticated caller cannot probe
+        // the current username through the "same username" error.
         if !verify_record_password(&old_record, old_password).await {
             return Err(PasswordChangeError::InvalidPassword);
         }
-        let username = old_record.username.clone();
-        if username.trim().is_empty() {
-            return Err(PasswordChangeError::AuthChanged);
+        let effective_username = target_username
+            .clone()
+            .unwrap_or_else(|| old_record.username.clone());
+        let password_changed = target_password.is_some();
+        if effective_username == old_record.username && !password_changed {
+            return Err(PasswordChangeError::InvalidInput(
+                "新用户名与当前用户名相同，请填写新的用户名或密码".to_string(),
+            ));
         }
-        let password = new_password.to_string();
-        let new_record = tokio::task::spawn_blocking(move || make_record(&username, &password))
-            .await
-            .map_err(|e| PasswordChangeError::Internal(format!("密码哈希任务失败: {e}")))?
-            .map_err(PasswordChangeError::Internal)?;
+
+        let new_record = if let Some(password) = target_password {
+            let username = effective_username.clone();
+            tokio::task::spawn_blocking(move || make_record(&username, &password))
+                .await
+                .map_err(|e| PasswordChangeError::Internal(format!("密码哈希任务失败: {e}")))?
+                .map_err(PasswordChangeError::Internal)?
+        } else {
+            // Username-only change: keep the existing salt/iterations/hash untouched.
+            let mut record = old_record.clone();
+            record.username = effective_username.clone();
+            record.updated_at = now_unix();
+            record
+        };
 
         let _transition = self.password_lock.lock().await;
 
         let mut state_guard = self.state.write().await;
         if state_guard.generation != expected_generation {
             return Err(PasswordChangeError::AuthChanged);
+        }
+        if new_record.username == state_guard.record.username && !password_changed {
+            return Err(PasswordChangeError::InvalidInput(
+                "新用户名与当前用户名相同，请填写新的用户名或密码".to_string(),
+            ));
         }
         let mut sessions = self.sessions.lock().await;
         let now = now_unix();
@@ -394,6 +458,20 @@ impl WebAuth {
             username,
             token,
         })
+    }
+
+    /// Backward-compatible password-only wrapper around [`Self::change_credentials`].
+    ///
+    /// Only used by unit tests; production handlers call [`Self::change_credentials`].
+    #[cfg(test)]
+    pub async fn change_password(
+        &self,
+        old_password: &str,
+        new_password: &str,
+        current_session: &str,
+    ) -> Result<PasswordChange, PasswordChangeError> {
+        self.change_credentials(old_password, None, Some(new_password), current_session)
+            .await
     }
 
     async fn insert_session(&self, username: &str) -> String {
@@ -726,6 +804,160 @@ mod tests {
         );
         // The failed attempt must not have changed the credentials.
         assert!(auth.verify_current_password("correct-password").await);
+    }
+
+    #[test]
+    fn username_validation_rules() {
+        assert_eq!(validate_new_username("  admin2  ").as_deref(), Ok("admin2"));
+        assert_eq!(validate_new_username("管理员").as_deref(), Ok("管理员"));
+        assert!(validate_new_username("").is_err());
+        assert!(validate_new_username("    ").is_err());
+        assert!(validate_new_username(&"a".repeat(65)).is_err());
+        assert_eq!(validate_new_username(&"a".repeat(64)).unwrap().len(), 64);
+        assert!(validate_new_username("bad name").is_err());
+        assert!(validate_new_username("bad\tname").is_err());
+        assert!(validate_new_username("bad\u{0}name").is_err());
+    }
+
+    async fn reload(auth: &WebAuth) -> WebAuth {
+        WebAuth::load_or_init(
+            auth.auth_file.clone(),
+            "env".into(),
+            "env-password".into(),
+            Duration::from_secs(3600),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn cleanup(auth: &WebAuth) {
+        if let Some(dir) = auth.auth_file.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn change_username_only_preserves_password_and_rotates_sessions() {
+        let auth = test_auth();
+        let current = auth.create_session("admin").await;
+        let other = auth.create_session("admin").await;
+
+        let changed = auth
+            .change_credentials("correct-password", Some("root"), None, &current)
+            .await
+            .unwrap();
+        assert_eq!(changed.username, "root");
+        assert_ne!(changed.token, current);
+
+        // Old username rejected; new username still accepts the OLD password (hash kept).
+        assert!(auth.verify_login("admin", "correct-password").await.is_none());
+        assert!(auth.verify_login("root", "correct-password").await.is_some());
+        // Every other session revoked; the initiating session was rotated too.
+        assert!(auth.validate_session(&other).await.is_none());
+        assert!(auth.validate_session(&current).await.is_none());
+        assert_eq!(
+            auth.validate_session(&changed.token).await.as_deref(),
+            Some("root")
+        );
+
+        let reloaded = reload(&auth).await;
+        assert!(reloaded
+            .verify_login("root", "correct-password")
+            .await
+            .is_some());
+        assert!(reloaded
+            .verify_login("admin", "correct-password")
+            .await
+            .is_none());
+        cleanup(&auth);
+    }
+
+    #[tokio::test]
+    async fn change_username_and_password_together() {
+        let auth = test_auth();
+        let session = auth.create_session("admin").await;
+
+        let changed = auth
+            .change_credentials(
+                "correct-password",
+                Some("root"),
+                Some("brand-new-password"),
+                &session,
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.username, "root");
+        assert!(auth.verify_login("admin", "correct-password").await.is_none());
+        assert!(auth
+            .verify_login("admin", "brand-new-password")
+            .await
+            .is_none());
+        assert!(auth
+            .verify_login("root", "brand-new-password")
+            .await
+            .is_some());
+        assert!(auth.validate_session(&session).await.is_none());
+        assert_eq!(
+            auth.validate_session(&changed.token).await.as_deref(),
+            Some("root")
+        );
+        assert_eq!(auth.state.read().await.generation, 2);
+
+        let reloaded = reload(&auth).await;
+        assert!(reloaded
+            .verify_login("root", "brand-new-password")
+            .await
+            .is_some());
+        assert!(reloaded
+            .verify_login("root", "correct-password")
+            .await
+            .is_none());
+        cleanup(&auth);
+    }
+
+    #[tokio::test]
+    async fn change_credentials_rejects_noop_and_wrong_password() {
+        let auth = test_auth();
+        let session = auth.create_session("admin").await;
+        let (before_user, before_generation) = {
+            let guard = auth.state.read().await;
+            (guard.record.username.clone(), guard.generation)
+        };
+
+        // Same username with no new password is a no-op and must be rejected.
+        assert!(matches!(
+            auth.change_credentials("correct-password", Some("admin"), None, &session)
+                .await,
+            Err(PasswordChangeError::InvalidInput(_))
+        ));
+        // Blank username plus blank/absent password must be rejected.
+        assert!(matches!(
+            auth.change_credentials("correct-password", Some("   "), Some(""), &session)
+                .await,
+            Err(PasswordChangeError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            auth.change_credentials("correct-password", None, None, &session)
+                .await,
+            Err(PasswordChangeError::InvalidInput(_))
+        ));
+        // A wrong old password must leave username/generation and the session untouched.
+        assert_eq!(
+            auth.change_credentials("wrong-password", Some("root"), None, &session)
+                .await
+                .unwrap_err(),
+            PasswordChangeError::InvalidPassword
+        );
+        {
+            let guard = auth.state.read().await;
+            assert_eq!(guard.record.username, before_user);
+            assert_eq!(guard.generation, before_generation);
+        }
+        assert_eq!(
+            auth.validate_session(&session).await.as_deref(),
+            Some("admin")
+        );
+        cleanup(&auth);
     }
 
     #[tokio::test]

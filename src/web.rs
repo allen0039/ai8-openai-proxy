@@ -4,12 +4,15 @@ use crate::openai::ChatCompletionRequest;
 use crate::request_log::LogFilter;
 use crate::session::RemoveOutcome;
 use crate::settings::{
-    redact_proxy_url, validate_upstream_proxy, ApiKeyIdentity, RuntimeSettings, SettingsError,
+    parse_proxy_parts, redact_proxy_url, resolve_proxy_input, validate_upstream_proxy,
+    ApiKeyIdentity, ProxyConfigInput, RuntimeSettings, SettingsError,
 };
-use crate::upstream::{sanitize_balance, sanitize_error_text, UpstreamClient, UpstreamError};
+use crate::upstream::{
+    sanitize_balance, sanitize_error_text, ProxyTestResult, UpstreamClient, UpstreamError,
+};
 use crate::web_auth::{
     build_clear_cookie, build_session_cookie, client_ip, is_secure_request, session_cookie,
-    validate_new_password, PasswordChangeError,
+    PasswordChangeError,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
@@ -292,15 +295,11 @@ fn err_json(status: StatusCode, message: impl AsRef<str>) -> Response {
 }
 
 fn parse_json_body<T>(payload: Result<Json<T>, JsonRejection>) -> Result<T, Response> {
-    payload.map(|Json(v)| v).map_err(|e| {
-        err_json(
-            StatusCode::BAD_REQUEST,
-            format!(
-                "请求体解析失败: {}",
-                sanitize_error_text(&e.body_text())
-            ),
-        )
-    })
+    // Never echo decoder/serde messages: on a field type mismatch they can include
+    // request-supplied bytes such as a submitted proxy password.
+    payload
+        .map(|Json(v)| v)
+        .map_err(|_| err_json(StatusCode::BAD_REQUEST, "请求体 JSON 格式或字段类型无效"))
 }
 
 fn append_cookie(resp: &mut Response, cookie: &str) {
@@ -491,7 +490,9 @@ struct PasswordRequest {
     #[serde(default)]
     old_password: String,
     #[serde(default)]
-    new_password: String,
+    new_username: Option<String>,
+    #[serde(default)]
+    new_password: Option<String>,
 }
 
 async fn api_password(
@@ -508,20 +509,26 @@ async fn api_password(
         Err(resp) => return resp,
     };
 
-    if let Err(msg) = validate_new_password(&req.new_password) {
-        return err_json(StatusCode::BAD_REQUEST, msg);
-    }
-    // `change_password` verifies the old password against a snapshot and then, under the
-    // password transition lock, re-checks the generation and that this session is still
-    // valid before persisting, rotating sessions, and issuing the refreshed cookie.
+    // `change_credentials` validates the optional new username/password, verifies the old
+    // password against a snapshot, and then, under the password transition lock, re-checks
+    // the generation and that this session is still valid before persisting, rotating
+    // sessions, and issuing the refreshed cookie.
     let changed = match state
         .web_auth
-        .change_password(&req.old_password, &req.new_password, &current_token)
+        .change_credentials(
+            &req.old_password,
+            req.new_username.as_deref(),
+            req.new_password.as_deref(),
+            &current_token,
+        )
         .await
     {
         Ok(v) => v,
         Err(PasswordChangeError::InvalidPassword) => {
             return err_json(StatusCode::BAD_REQUEST, "当前密码不正确");
+        }
+        Err(PasswordChangeError::InvalidInput(msg)) => {
+            return err_json(StatusCode::BAD_REQUEST, msg);
         }
         Err(PasswordChangeError::AuthChanged) => {
             return err_json(StatusCode::CONFLICT, "登录状态已变化，请重新登录");
@@ -529,7 +536,7 @@ async fn api_password(
         Err(PasswordChangeError::Internal(msg)) => {
             return err_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("保存新密码失败: {}", sanitize_error_text(&msg)),
+                format!("保存账户信息失败: {}", sanitize_error_text(&msg)),
             );
         }
     };
@@ -932,6 +939,8 @@ fn redacted_settings_json(s: &RuntimeSettings) -> Value {
         "model_cache_ttl_secs": s.model_cache_ttl_secs,
         "upstream_proxy_configured": !s.upstream_proxy.is_empty(),
         "upstream_proxy_display": redact_proxy_url(&s.upstream_proxy),
+        // Structured view for the settings form. Contains no raw password.
+        "upstream_proxy_parts": parse_proxy_parts(&s.upstream_proxy),
     })
 }
 
@@ -957,6 +966,9 @@ struct SettingsPayload {
     /// `None` keeps existing proxy; `Some("")` clears to direct; `Some(url)` sets new proxy.
     #[serde(default)]
     upstream_proxy: Option<String>,
+    /// Structured proxy input from the panel; takes precedence over `upstream_proxy`.
+    #[serde(default)]
+    upstream_proxy_config: Option<ProxyConfigInput>,
 }
 
 async fn api_update_settings(
@@ -976,10 +988,16 @@ async fn api_update_settings(
     // so concurrent settings PUTs never apply live limits or proxy clients out of order.
     let _apply_guard = state.settings_apply_lock.lock().await;
     let current = state.settings.snapshot().await;
-    let raw_proxy = req.upstream_proxy.unwrap_or(current.upstream_proxy);
-    let validated_proxy = match validate_upstream_proxy(&raw_proxy) {
-        Ok(p) => p,
-        Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+    let validated_proxy = match (req.upstream_proxy_config, req.upstream_proxy) {
+        (Some(config), _) => match resolve_proxy_input(&current.upstream_proxy, &config) {
+            Ok(p) => p,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+        },
+        (None, Some(raw)) => match validate_upstream_proxy(&raw) {
+            Ok(p) => p,
+            Err(msg) => return err_json(StatusCode::BAD_REQUEST, msg),
+        },
+        (None, None) => current.upstream_proxy.clone(),
     };
     let new_http_client = match UpstreamClient::build_http_client(if validated_proxy.is_empty() {
         None
@@ -1029,6 +1047,9 @@ async fn api_update_settings(
 struct ProxyTestPayload {
     #[serde(default)]
     upstream_proxy: Option<String>,
+    /// Structured proxy input from the panel; takes precedence over `upstream_proxy`.
+    #[serde(default)]
+    upstream_proxy_config: Option<ProxyConfigInput>,
 }
 
 async fn api_test_proxy(
@@ -1044,19 +1065,33 @@ async fn api_test_proxy(
     } else {
         match serde_json::from_slice(&body) {
             Ok(v) => v,
-            Err(e) => {
+            Err(_) => {
+                // Static message only: serde's error text can echo submitted values.
                 return err_json(
                     StatusCode::BAD_REQUEST,
-                    format!(
-                        "请求体解析失败: {}",
-                        sanitize_error_text(&e.to_string())
-                    ),
+                    "请求体 JSON 格式或字段类型无效",
                 );
             }
         }
     };
 
-    let result = state.upstream.test_proxy(req.upstream_proxy.as_deref()).await;
+    let result = match req.upstream_proxy_config.as_ref() {
+        Some(config) => {
+            let current = state.settings.snapshot().await;
+            match resolve_proxy_input(&current.upstream_proxy, config) {
+                Ok(resolved) => state.upstream.test_proxy(Some(&resolved)).await,
+                Err(msg) => ProxyTestResult {
+                    ok: false,
+                    proxy: String::new(),
+                    latency_ms: 0,
+                    models_count: None,
+                    error: Some(msg),
+                    error_code: Some("invalid_proxy"),
+                },
+            }
+        }
+        None => state.upstream.test_proxy(req.upstream_proxy.as_deref()).await,
+    };
     ok_json(json!(result))
 }
 

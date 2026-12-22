@@ -219,6 +219,8 @@ textarea.input { resize: vertical; line-height: 1.5; }
 .form-row .input { flex: 1; min-width: 180px; }
 .input-with-toggle { display: flex; flex: 1; min-width: 220px; gap: 6px; align-items: center; }
 .settings-form { display: flex; flex-direction: column; gap: 12px; }
+.proxy-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; }
+.proxy-grid .field { min-width: 0; }
 .pg-toggles { display: flex; flex-direction: column; gap: 8px; padding-bottom: 4px; }
 
 /* Tables */
@@ -637,12 +639,39 @@ td code { font-size: 12px; }
             </label>
             <label class="check"><input id="set-delete-evicted" type="checkbox"> 回收 / 过期时在上游删除会话（delete_evicted_sessions）</label>
             <label class="check"><input id="set-default-web-search" type="checkbox"> 默认开启联网搜索（default_web_search）</label>
-            <label class="field">
+            <div class="field">
               <span>上游代理入口 <code>upstream_proxy</code></span>
               <span id="set-proxy-current" class="muted small">当前：直连（未配置）</span>
-              <input id="set-upstream-proxy" class="input" type="text" autocomplete="off" placeholder="留空保持不变；支持 http://、https://、socks5://、socks5h://（可带 user:pass@）">
-            </label>
-            <label class="check"><input id="set-clear-proxy" type="checkbox"> 清除代理，恢复直连</label>
+            </div>
+            <div class="proxy-grid">
+              <label class="field">
+                <span>代理类型</span>
+                <select id="set-proxy-scheme" class="input">
+                  <option value="">直连（不使用代理）</option>
+                  <option value="socks5h">SOCKS5H（推荐，远端解析 DNS）</option>
+                  <option value="socks5">SOCKS5</option>
+                  <option value="http">HTTP</option>
+                  <option value="https">HTTPS</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>IP 或域名</span>
+                <input id="set-proxy-host" class="input" type="text" autocomplete="off" placeholder="例如 1.2.3.4 或 hk.example.com">
+              </label>
+              <label class="field">
+                <span>端口</span>
+                <input id="set-proxy-port" class="input" type="number" min="1" max="65535" step="1" placeholder="例如 1080">
+              </label>
+              <label class="field">
+                <span>账号（可选）</span>
+                <input id="set-proxy-username" class="input" type="text" autocomplete="off" placeholder="无认证可留空">
+              </label>
+              <label class="field">
+                <span>密码（可选）</span>
+                <input id="set-proxy-password" class="input" type="password" autocomplete="new-password" placeholder="无认证可留空">
+              </label>
+            </div>
+            <label id="set-proxy-clear-pwd-wrap" class="check" hidden><input id="set-proxy-clear-password" type="checkbox"> 清除已保存密码</label>
             <div id="proxy-test-msg" class="form-msg" hidden></div>
             <div id="settings-msg" class="form-msg" hidden></div>
             <div class="card-actions">
@@ -654,14 +683,15 @@ td code { font-size: 12px; }
         <div class="card">
           <div class="card-title">账户与密码</div>
           <div class="kv"><span>当前用户</span><strong id="account-username">—</strong></div>
-          <p class="muted small">修改密码后会以 PBKDF2-HMAC-SHA256 + 随机盐重新写入 <code>AUTH_FILE</code>，并注销其他所有已登录会话。</p>
+          <p class="muted small">修改用户名或密码都需要验证当前密码；保存后会写入 <code>AUTH_FILE</code> 并注销其他所有已登录会话。仅修改密码会以 PBKDF2-HMAC-SHA256 + 新的随机盐重新哈希；仅修改用户名会保留现有密码哈希。</p>
           <form id="password-form" class="settings-form">
             <label class="field"><span>当前密码</span><input id="pwd-old" class="input" type="password" autocomplete="current-password" required></label>
-            <label class="field"><span>新密码（至少 8 位）</span><input id="pwd-new" class="input" type="password" autocomplete="new-password" minlength="8" required></label>
-            <label class="field"><span>确认新密码</span><input id="pwd-confirm" class="input" type="password" autocomplete="new-password" minlength="8" required></label>
+            <label class="field"><span>新用户名（留空保持不变）</span><input id="acct-new-username" class="input" type="text" autocomplete="username"></label>
+            <label class="field"><span>新密码（留空保持不变，至少 8 位）</span><input id="pwd-new" class="input" type="password" autocomplete="new-password"></label>
+            <label class="field"><span>确认新密码</span><input id="pwd-confirm" class="input" type="password" autocomplete="new-password"></label>
             <div id="pwd-msg" class="form-msg" hidden></div>
             <div class="btn-group">
-              <button id="pwd-submit" class="btn btn-primary" type="submit">修改密码</button>
+              <button id="pwd-submit" class="btn btn-primary" type="submit">保存账户与密码</button>
               <button id="logout-btn" class="btn btn-danger" type="button">退出登录</button>
             </div>
           </form>
@@ -682,6 +712,7 @@ td code { font-size: 12px; }
   // -------------------------------------------------------------------------
   var state = {
     username: '',
+    accountRev: 0,
     version: '',
     tab: 'overview',
     overview: null,
@@ -696,6 +727,7 @@ td code { font-size: 12px; }
     logs: [],
     logSummary: null,
     settings: null,
+    proxyHasSavedPassword: false,
     playground: {
       messages: [],
       attachments: [],
@@ -709,6 +741,13 @@ td code { font-size: 12px; }
   // -------------------------------------------------------------------------
   function $(id) {
     return document.getElementById(id);
+  }
+
+  // Trims exactly the characters matched by Rust's `char::is_whitespace`
+  // (Unicode White_Space), so usernames are not altered differently by the UI.
+  var RUST_WS = /^[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t\n\v\f\r \u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g;
+  function trimRustWhitespace(value) {
+    return String(value == null ? '' : value).replace(RUST_WS, '');
   }
 
   function clear(node) {
@@ -962,6 +1001,7 @@ td code { font-size: 12px; }
   }
 
   function enterApp(username) {
+    state.accountRev += 1;
     state.username = username || 'admin';
     $('login-view').hidden = true;
     $('main-view').hidden = false;
@@ -1007,7 +1047,7 @@ td code { font-size: 12px; }
       errNode.hidden = true;
       errNode.textContent = '';
       var submit = $('login-submit');
-      var username = $('login-username').value.trim();
+      var username = trimRustWhitespace($('login-username').value);
       var password = $('login-password').value;
       if (!username || !password) {
         errNode.textContent = '请输入用户名和密码';
@@ -1041,6 +1081,7 @@ td code { font-size: 12px; }
   // Overview
   // -------------------------------------------------------------------------
   async function loadOverview() {
+    var rev = state.accountRev;
     var data = await api('/admin/api/overview');
     state.overview = data;
     state.version = data.version || '';
@@ -1086,7 +1127,7 @@ td code { font-size: 12px; }
     $('kpi-tokens').textContent = String(summary.total_tokens || 0);
     $('kpi-cost').textContent = formatCost(summary.total_cost || 0) + ' ⚡';
     $('ov-sync-url').value = window.location.origin + (data.tampermonkey_sync_path || '/admin/token');
-    if (data.web_username) {
+    if (data.web_username && rev === state.accountRev) {
       $('account-username').textContent = data.web_username;
       $('sidebar-username').textContent = data.web_username;
     }
@@ -1607,8 +1648,74 @@ td code { font-size: 12px; }
     $('set-proxy-current').textContent = s.upstream_proxy_configured
       ? '当前：' + (s.upstream_proxy_display || '已配置')
       : '当前：直连（未配置）';
-    $('set-upstream-proxy').value = '';
-    $('set-clear-proxy').checked = false;
+    renderProxyFields(s.upstream_proxy_parts || null);
+  }
+
+  // Fills the structured proxy inputs from the redacted settings payload. Any saved
+  // password is never returned by the API, so the password input always starts empty.
+  function renderProxyFields(parts) {
+    $('set-proxy-scheme').value = (parts && parts.scheme) ? parts.scheme : '';
+    $('set-proxy-host').value = (parts && parts.host) ? parts.host : '';
+    $('set-proxy-port').value = (parts && parts.port) ? String(parts.port) : '';
+    $('set-proxy-username').value = (parts && parts.username) ? parts.username : '';
+    $('set-proxy-password').value = '';
+    $('set-proxy-clear-password').checked = false;
+    state.proxyHasSavedPassword = Boolean(parts && parts.has_password);
+    $('set-proxy-clear-pwd-wrap').hidden = !state.proxyHasSavedPassword;
+    syncProxyInputsState();
+  }
+
+  // Direct mode disables the endpoint/credential fields; the password placeholder
+  // explains whether a saved credential will be kept.
+  function syncProxyInputsState() {
+    var scheme = $('set-proxy-scheme').value;
+    var direct = scheme === '';
+    ['set-proxy-host', 'set-proxy-port', 'set-proxy-username', 'set-proxy-password'].forEach(function (id) {
+      $(id).disabled = direct;
+    });
+    var clearBox = $('set-proxy-clear-password');
+    clearBox.disabled = direct || !state.proxyHasSavedPassword;
+    if (direct) clearBox.checked = false;
+    var keepSaved = state.proxyHasSavedPassword && !clearBox.checked;
+    $('set-proxy-password').placeholder = keepSaved ? '已保存密码，留空保持不变' : '无认证可留空';
+  }
+
+  // Builds the structured proxy payload. All encoding happens server-side, so raw
+  // characters (@ : / # ? % etc.) are sent verbatim from the password field.
+  function collectProxyConfig() {
+    var scheme = $('set-proxy-scheme').value;
+    if (!scheme) return { scheme: '' };
+    var host = $('set-proxy-host').value.trim();
+    if (!host) {
+      throw new Error('请填写代理 IP 或域名');
+    }
+    if (/[\s]/.test(host) || host.indexOf('://') !== -1 || /[\/?#@]/.test(host)) {
+      throw new Error('代理地址只填写 IP 或域名，不要包含空格、协议前缀或 / ? # @ 字符');
+    }
+    var portText = $('set-proxy-port').value.trim();
+    if (!portText) {
+      throw new Error('请填写代理端口（1–65535）');
+    }
+    if (!/^[0-9]+$/.test(portText)) {
+      throw new Error('请填写 1–65535 之间的端口');
+    }
+    var port = Number(portText);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error('请填写 1–65535 之间的端口');
+    }
+    // Keep the username verbatim (leading/trailing spaces matter for credential matching).
+    var username = $('set-proxy-username').value;
+    var password = $('set-proxy-password').value;
+    var clearPassword = $('set-proxy-clear-password').checked && state.proxyHasSavedPassword;
+    return {
+      scheme: scheme,
+      host: host,
+      port: port,
+      username: username,
+      password: password ? password : null,
+      keep_password: Boolean(state.proxyHasSavedPassword && !password && !clearPassword),
+      clear_password: Boolean(clearPassword),
+    };
   }
 
   function showFormMsg(node, text, isError) {
@@ -1619,6 +1726,8 @@ td code { font-size: 12px; }
   }
 
   function bindSettings() {
+    $('set-proxy-scheme').addEventListener('change', syncProxyInputsState);
+    $('set-proxy-clear-password').addEventListener('change', syncProxyInputsState);
     $('settings-form').addEventListener('submit', async function (ev) {
       ev.preventDefault();
       var msg = $('settings-msg');
@@ -1631,12 +1740,11 @@ td code { font-size: 12px; }
         delete_evicted_sessions: $('set-delete-evicted').checked,
         default_web_search: $('set-default-web-search').checked,
       };
-      var clearProxy = $('set-clear-proxy').checked;
-      var proxyInput = $('set-upstream-proxy').value.trim();
-      if (clearProxy) {
-        payload.upstream_proxy = '';
-      } else if (proxyInput) {
-        payload.upstream_proxy = proxyInput;
+      try {
+        payload.upstream_proxy_config = collectProxyConfig();
+      } catch (err) {
+        showFormMsg(msg, err.message || '代理设置无效', true);
+        return;
       }
       if (!Number.isInteger(payload.max_sessions) || payload.max_sessions < 1) {
         showFormMsg(msg, '最大会话数必须是大于等于 1 的整数', true);
@@ -1670,12 +1778,11 @@ td code { font-size: 12px; }
       var testMsg = $('proxy-test-msg');
       testMsg.hidden = true;
       var body = {};
-      var clearProxy = $('set-clear-proxy').checked;
-      var proxyInput = $('set-upstream-proxy').value.trim();
-      if (clearProxy) {
-        body.upstream_proxy = '';
-      } else if (proxyInput) {
-        body.upstream_proxy = proxyInput;
+      try {
+        body.upstream_proxy_config = collectProxyConfig();
+      } catch (err) {
+        showFormMsg(testMsg, err.message || '代理设置无效', true);
+        return;
       }
       btn.disabled = true;
       btn.textContent = '测试中…';
@@ -1711,32 +1818,63 @@ td code { font-size: 12px; }
       var msg = $('pwd-msg');
       msg.hidden = true;
       var oldPwd = $('pwd-old').value;
+      var newUser = trimRustWhitespace($('acct-new-username').value);
       var newPwd = $('pwd-new').value;
       var confirmPwd = $('pwd-confirm').value;
-      if (!oldPwd || !newPwd) {
-        showFormMsg(msg, '请填写当前密码和新密码', true);
+      if (!oldPwd) {
+        showFormMsg(msg, '请输入当前密码', true);
         return;
       }
-      if (newPwd.length < 8) {
+      if (!newUser && !newPwd) {
+        showFormMsg(msg, '请填写新用户名或新密码', true);
+        return;
+      }
+      if (newUser && newUser === state.username && !newPwd) {
+        showFormMsg(msg, '新用户名与当前用户名相同，请填写新的用户名或密码', true);
+        return;
+      }
+      if (newUser && Array.from(newUser).length > 64) {
+        showFormMsg(msg, '新用户名长度不能超过 64 个字符', true);
+        return;
+      }
+      if (newUser && /[\p{White_Space}\p{Cc}]/u.test(newUser)) {
+        showFormMsg(msg, '新用户名不能包含空白或控制字符', true);
+        return;
+      }
+      if (newPwd && !trimRustWhitespace(newPwd)) {
+        showFormMsg(msg, '新密码不能为空', true);
+        return;
+      }
+      var pwdLen = Array.from(newPwd).length;
+      if (newPwd && pwdLen < 8) {
         showFormMsg(msg, '新密码至少需要 8 个字符', true);
         return;
       }
-      if (newPwd !== confirmPwd) {
+      if (newPwd && pwdLen > 256) {
+        showFormMsg(msg, '新密码长度不能超过 256 个字符', true);
+        return;
+      }
+      if ((newPwd || confirmPwd) && newPwd !== confirmPwd) {
         showFormMsg(msg, '两次输入的新密码不一致', true);
         return;
       }
+      var payload = { old_password: oldPwd };
+      if (newUser) { payload.new_username = newUser; }
+      if (newPwd) { payload.new_password = newPwd; }
       var btn = $('pwd-submit');
       btn.disabled = true;
       try {
-        await api('/admin/api/password', {
-          method: 'POST',
-          body: { old_password: oldPwd, new_password: newPwd },
-        });
+        var data = await api('/admin/api/password', { method: 'POST', body: payload });
+        state.username = (data && data.username) ? data.username : (newUser || state.username);
+        state.accountRev += 1;
+        $('sidebar-username').textContent = state.username;
+        $('account-username').textContent = state.username;
         $('pwd-old').value = '';
+        $('acct-new-username').value = '';
         $('pwd-new').value = '';
         $('pwd-confirm').value = '';
-        showFormMsg(msg, '密码已更新，其他会话已注销；当前会话保持登录。', false);
-        showToast('密码已更新');
+        showFormMsg(msg, '账户信息已更新（当前用户：' + state.username + '），其他会话已注销；当前会话保持登录。', false);
+        showToast('账户信息已更新');
       } catch (err) {
         showFormMsg(msg, err.message || '修改失败', true);
       } finally {
