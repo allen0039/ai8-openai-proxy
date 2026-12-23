@@ -1,6 +1,6 @@
 [package]
 name = "ai8-openai-proxy"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "Lightweight OpenAI-compatible proxy for ai8.rcouyi.com with context-preserving session reuse and multimodal support"
 
