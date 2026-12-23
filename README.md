@@ -26,7 +26,7 @@
 - **自动发现上游信息**：`AUTO_DISCOVER_UPSTREAM=true`（默认）时启动异步尝试从 `SITE_URL` 入口 JS 更新 `API_BASE_URL` 与 `X-APP-VERSION`，失败回退环境变量；注意发现成功时会**覆盖** `API_BASE_URL` / `APP_VERSION`，需要固定值请设为 `false`。
 - **附件 SSRF 防护**：默认拒绝 loopback / 私网 / 链路本地 / CGNAT / 组播 / 文档网段及 IPv4-mapped IPv6（如 `::ffff:127.0.0.1`），每一跳重定向都重新解析，并通过 `resolve_to_addrs` 将 DNS 绑定到校验后的地址（防止 DNS Rebinding TOCTOU）；禁用环境代理，只有显式设置 `ALLOW_PRIVATE_URLS=true` 才放行私网。
 - **动态运行设置 + 命名 API Key**：在面板中热更新会话模式/上限/TTL、模型缓存 TTL 等，持久化到 `SETTINGS_FILE`；支持多把命名 API Key（`default` 为 `.env` `PROXY_API_KEY` 只读内置密钥）。
-- **请求日志与在线测试**：内存环形缓冲保留最近 200 条请求元数据（**不保存对话内容、Prompt 与附件数据**），含 TTFT、Tokens、实际/估算花费与会话复用统计；面板内置多轮 Playground 便于验证。
+- **请求日志与在线测试**：环形缓冲默认保留最近 1000 条请求元数据（**不保存对话内容、Prompt 与附件数据**），并默认持久化到 `/data/request_logs.json`，重启/更新不丢失；含 TTFT、Tokens、实际/估算花费与会话复用统计；面板内置多轮 Playground 便于验证。
 
 ## Web 控制面板 `/admin`
 
@@ -41,7 +41,7 @@
   3. **模型列表**：来自 `/chat/tmpl` 缓存，展示积分价格、图片/文件/思考能力与推理档位，支持搜索、强制刷新、一键带入在线测试。
   4. **会话池**：查看会话 ID、模型、作用域、轮次、空闲时间、是否使用中；支持删除单个空闲会话（同时在上游删除）与清空全部空闲会话。
   5. **在线测试（Playground）**：多轮对话（记录密钥名 `web-test`），可选模型 / 推理档位 / 系统提示词 / 流式 / 联网搜索，通过 FileReader 以 data URI 附加图片或文件；每条回复展示 TTFT、总耗时、会话命中/未命中、Tokens、花费遥测标签。
-  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 200 条请求日志与汇总；修改动态运行设置（含**热更新上游代理与连通性测试**）并立即生效；修改登录用户名 / 密码（可单独修改用户名或密码，也可同时修改）与退出登录。
+  6. **日志与设置**：按模型 / 密钥名 / 状态筛选最近 `REQUEST_LOG_MAX_ENTRIES`（默认 1000）条请求日志与汇总；修改动态运行设置（含**热更新上游代理与连通性测试**）并立即生效；修改登录用户名 / 密码（可单独修改用户名或密码，也可同时修改）与退出登录。
 - **上游代理配置**：面板提供结构化表单——协议下拉框（直连 / SOCKS5H / SOCKS5 / HTTP / HTTPS）、IP 或域名、端口、可选账号与密码。账号密码中的 `@`、`:`、`/`、`#`、`?` 等特殊字符由服务端自动做 URL 编码，无需手动转义；已保存密码不会通过任何 API 返回，留空即保持不变（更换地址、端口或用户名时必须重新输入或勾选清除）。`.env` 的 `UPSTREAM_PROXY` 仍完全兼容，可直接填写完整代理 URL。
 - **管理 API（除 login 外均需 `ai8_session` Cookie，无通配 CORS）**：
   - `POST /admin/api/login`、`POST /admin/api/logout`、`GET /admin/api/me`
@@ -63,7 +63,7 @@
 
 ## 请求日志与花费统计
 
-- 内存环形缓冲最多保留 200 条请求元数据，不保存消息正文、Prompt、附件数据。
+- 环形缓冲默认保留最近 1000 条请求元数据，并默认持久化到 `REQUEST_LOG_FILE`（`/data/request_logs.json`，原子写入、权限 `0600`），重启/更新不丢失；不保存消息正文、Prompt、附件数据。
 - 每条日志包含：请求/上游模型、`key_name`、状态码、短错误标签、是否流式、会话是否复用、图片/文件数量、TTFT、总耗时、prompt/completion/total tokens、花费及 `cost_source`。
 - `cost_source`：`actual` 来自流式/非流式响应 Meta 中的 `useIntegral` / `integral` / `cost` / `deductIntegral`；否则 `estimated` 来自模型 `attr.integral`；都没有则为 `null`。
 
@@ -81,6 +81,8 @@
 | `WEB_PASSWORD` | 空 | 首次启动且 `AUTH_FILE` 不存在时必填；之后以持久化哈希为准 |
 | `AUTH_FILE` | `/data/auth.json` | 登录用户名/密码哈希持久化文件（`0600`） |
 | `SETTINGS_FILE` | `/data/settings.json` | 动态设置与命名 API Key 持久化文件（`0600`） |
+| `REQUEST_LOG_FILE` | `/data/request_logs.json` | 请求日志元数据持久化文件（`0600`）；设为空字符串则仅保存在内存、重启清空 |
+| `REQUEST_LOG_MAX_ENTRIES` | `1000` | 保留的最近请求日志条数（1–10000，越界自动夹紧） |
 | `WEB_SESSION_TTL_SECS` | `86400` | 网页面板登录会话有效期（秒） |
 | `TRUST_PROXY` | `false` | 是否信任反代传入的 `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Host`；直连公网时保持 `false`，否则可被伪造 |
 | `ALLOW_PRIVATE_URLS` | `false` | 允许附件 URL 访问私网/本机地址（关闭 SSRF 防护，仅限可信内网） |
@@ -183,5 +185,5 @@ curl https://your-proxy.example.com/v1/chat/completions \
 
 - 仅限个人自用，注意控制并发与频率。
 - 上游 Web 接口不原生支持 OpenAI `tools` / `function_call` 与严格 `response_format` JSON Schema。
-- 请求日志与登录会话保存在内存中，容器重启后清空；`token.json`、`auth.json`、`settings.json` 持久化在 `/data` 卷。
+- 请求日志元数据默认持久化到 `REQUEST_LOG_FILE`（`/data/request_logs.json`；`REQUEST_LOG_FILE=""` 时仅保存在内存、重启清空）；登录会话保存在内存中，容器重启后清空；`token.json`、`auth.json`、`settings.json`、`request_logs.json` 均持久化在 `/data` 卷。
 - 本项目使用 `FROM scratch` 镜像，容器内无 `curl` / `sh`，请从外部反代或监控工具访问 `GET /healthz` 做健康检查。

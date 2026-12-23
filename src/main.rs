@@ -157,7 +157,15 @@ async fn main() {
         current_settings.max_sessions.max(1),
         Duration::from_secs(current_settings.session_ttl_secs),
     ));
-    let request_log = Arc::new(RequestLog::new());
+    let request_log = Arc::new(
+        RequestLog::load(config.request_log_file.clone(), config.request_log_max_entries).await,
+    );
+    let log_flusher = if request_log.is_persisted() {
+        Some(request_log.spawn_flusher(Duration::from_secs(1)))
+    } else {
+        None
+    };
+    let request_log_for_shutdown = Arc::clone(&request_log);
     let max_body_bytes = config.max_body_bytes;
     let listen_addr = config.listen_addr.clone();
 
@@ -195,13 +203,26 @@ async fn main() {
 
     info!(addr = %listen_addr, version = env!("CARGO_PKG_VERSION"), "ai8-openai-proxy listening");
 
-    if let Err(e) = axum::serve(
+    let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown_signal())
-    .await
-    {
+    .await;
+
+    // The background flusher is deliberately left running instead of aborted: cancelling it
+    // mid-write could drop the write lock while an atomic rename is still in flight. Dropping
+    // the handle detaches it, and `flush_now` serializes on the same write lock, so awaiting
+    // it here waits for any active write and then persists the newest snapshot.
+    drop(log_flusher);
+    if request_log_for_shutdown.is_persisted() {
+        match request_log_for_shutdown.flush_now().await {
+            Ok(()) => info!("Flushed request logs before shutdown"),
+            Err(e) => warn!(error = %e, "Failed flushing request logs during shutdown"),
+        }
+    }
+
+    if let Err(e) = serve_result {
         error!(error = %e, "Server exited with error");
         std::process::exit(1);
     }

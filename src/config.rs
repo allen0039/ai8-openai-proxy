@@ -1,3 +1,4 @@
+use crate::request_log::{DEFAULT_MAX_LOG_ENTRIES, MAX_LOG_ENTRIES_UPPER};
 use crate::settings::{
     MAX_SESSIONS_UPPER, MODEL_CACHE_TTL_UPPER_SECS, SESSION_TTL_UPPER_SECS,
 };
@@ -64,6 +65,10 @@ pub struct Config {
     pub auth_file: PathBuf,
     pub settings_file: PathBuf,
     pub web_session_ttl: Duration,
+    // Request log persistence
+    /// `None` disables persistence (REQUEST_LOG_FILE set to an empty string).
+    pub request_log_file: Option<PathBuf>,
+    pub request_log_max_entries: usize,
 }
 
 impl Config {
@@ -144,6 +149,23 @@ impl Config {
         let settings_file = PathBuf::from(env_or("SETTINGS_FILE", "/data/settings.json"));
         let web_session_ttl = Duration::from_secs(parse_u64("WEB_SESSION_TTL_SECS", 86400)?.max(1));
 
+        // Request log persistence. Unlike `env_or`, an explicitly empty REQUEST_LOG_FILE
+        // disables persistence instead of falling back to the default path.
+        let request_log_file = match env::var("REQUEST_LOG_FILE") {
+            Ok(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                }
+            }
+            Err(_) => Some(PathBuf::from("/data/request_logs.json")),
+        };
+        let request_log_max_entries =
+            parse_usize("REQUEST_LOG_MAX_ENTRIES", DEFAULT_MAX_LOG_ENTRIES)?
+                .clamp(1, MAX_LOG_ENTRIES_UPPER);
+
         Ok(Self {
             listen_addr,
             proxy_api_key,
@@ -175,6 +197,8 @@ impl Config {
             auth_file,
             settings_file,
             web_session_ttl,
+            request_log_file,
+            request_log_max_entries,
         })
     }
 }

@@ -1087,7 +1087,7 @@ td code { font-size: 12px; }
       <div class="panel-head">
         <div>
           <h2>日志与设置</h2>
-          <p class="muted">内存中最近 200 条请求元数据（不保存对话内容、Prompt 与附件数据）</p>
+          <p class="muted" id="logs-meta-hint">请求元数据（不保存对话内容、Prompt 与附件数据）</p>
         </div>
         <div class="btn-group">
           <button id="logs-refresh-btn" class="btn" type="button">刷新</button>
@@ -1242,6 +1242,8 @@ td code { font-size: 12px; }
     sessions: [],
     logs: [],
     logSummary: null,
+    logMaxEntries: 0,
+    logPersisted: false,
     settings: null,
     proxyHasSavedPassword: false,
     playground: {
@@ -2260,6 +2262,14 @@ td code { font-size: 12px; }
     var data = await api('/admin/api/logs' + logFilterQuery());
     state.logs = data.logs || [];
     state.logSummary = data.summary || { total: 0, success: 0, error: 0, reuse_hits: 0, reuse_rate: 0, total_tokens: 0, total_cost: 0 };
+    state.logMaxEntries = Number(data.max_entries) || 0;
+    state.logPersisted = Boolean(data.persisted);
+    var hint = $('logs-meta-hint');
+    if (hint) {
+      hint.textContent = state.logPersisted
+        ? '已持久化最近 ' + state.logMaxEntries + ' 条请求元数据（重启/更新不丢失，不保存对话内容、Prompt 与附件数据）'
+        : '内存中最近 ' + state.logMaxEntries + ' 条请求元数据（重启后清空，不保存对话内容、Prompt 与附件数据）';
+    }
     renderLogs();
   }
 
@@ -2339,7 +2349,10 @@ td code { font-size: 12px; }
       loadLogs().catch(function (err) { showToast(err.message || '查询失败', true); });
     });
     $('logs-clear-btn').addEventListener('click', async function () {
-      if (!window.confirm('确定清空内存中的全部请求日志吗？')) return;
+      var confirmText = state.logPersisted
+        ? '确定清空全部请求日志吗？（同时清空持久化记录）'
+        : '确定清空内存中的全部请求日志吗？';
+      if (!window.confirm(confirmText)) return;
       try {
         await api('/admin/api/logs', { method: 'DELETE' });
         showToast('日志已清空');

@@ -1123,14 +1123,22 @@ async fn api_logs(
         status: query.status,
     };
     let (summary, logs) = state.request_log.query(&filter);
-    ok_json(json!({ "summary": summary, "logs": logs }))
+    ok_json(json!({
+        "summary": summary,
+        "logs": logs,
+        "max_entries": state.request_log.max_entries(),
+        "persisted": state.request_log.is_persisted(),
+    }))
 }
 
 async fn api_clear_logs(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     if let Err(resp) = require_session(&state, &headers).await {
         return resp;
     }
-    state.request_log.clear();
+    if let Err(err) = state.request_log.clear().await {
+        tracing::warn!(error = %err, "Failed persisting cleared request logs");
+        return err_json(StatusCode::INTERNAL_SERVER_ERROR, "清空持久化日志文件失败");
+    }
     ok_json(json!({ "ok": true }))
 }
 

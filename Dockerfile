@@ -31,6 +31,7 @@ ENV LISTEN_ADDR=0.0.0.0:8080 \
     TOKEN_FILE=/data/token.json \
     AUTH_FILE=/data/auth.json \
     SETTINGS_FILE=/data/settings.json \
+    REQUEST_LOG_FILE=/data/request_logs.json \
     RUST_LOG=info
 
 EXPOSE 8080
